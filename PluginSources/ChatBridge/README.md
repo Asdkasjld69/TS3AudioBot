@@ -390,7 +390,7 @@ bot 可以在聊天里创建新 skill，且只影响自己这套 codewhale 环�
 - 发现方式：`CODEWHALE_HOME` 的 `skills_dir` 指向该目录
 - 沙箱内 bind 成 rw，模型用 `bash` 写入，`load_skill` 立即可加载
 
-内置的 52 个 skill 已复制进去（含新增的 `upload-password`、`playlists`、`bot-control`），属主 `root` 权限 755——模型可读不可改，
+内置的 52 个 skill 已复制进去（另加仓库自带、后装进去的 `upload-password`、`playlists`、`bot-control`、`bilibili-search`、`radio-search`），属主 `root` 权限 755——模型可读不可改，
 只能新建自己的技能。这样既保留 `weather`/`memory-persistence` 等内置能力，
 又不会让聊天内容改写它们。
 
@@ -455,6 +455,56 @@ runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox \
   /usr/bin/python3 /mystorage/audio/.ts3ab-skills/bilibili-search/scripts/bili_search.py \
   search 孤独摇滚 --limit 3
 ```
+
+### 网络电台（`radio-search`）
+
+让 bot 能搜网络电台，**并在列出的同时实测每条流能不能出声**，用户选中后
+再交给 `bot-control` 播放。数据和探测方法记在同目录 `API-NOTES.md`。
+
+这里的选择是被网络条件逼出来的：最初想用 radio.garden，但本机对它的
+TLS 握手与 HTTP 请求一律被 RST（按域名拦截，同为 Cloudflare 的
+`www.cloudflare.com` 却是 200），而它也没有公开 API。最终用
+radio-browser.info，且只有 `de1`/`de2` 的**明文 HTTP** 可用。
+
+两个实测约束写在脚本里，改动时不要绕开：
+
+- 目录接口单次响应超过约 6.6KB 会被中途重置，因此每页只取 5 条、靠
+  `offset` 分页凑数，`PAGE_SIZE` 不能为了“少发请求”调大
+- 目录里的 `lastcheckok=1` 不可信，8 条里有 2 条当场拉不到，所以默认
+  开探测；探测按 `Content-Type` + 实际字节判定，HLS 额外拉首个分片
+
+```
+python3 .../radio-search/scripts/radio_search.py search <关键词> [--country CN] [--language chinese] [--tag jazz] [--limit N]
+python3 .../radio-search/scripts/radio_search.py top [--country CN]
+python3 .../radio-search/scripts/radio_search.py probe <url>
+```
+
+部署与 bilibili-search 同构（`root:root` 755 拷进 `skills_dir`，模型只读）：
+
+```bash
+install -d -o root -g root -m 755 \
+  /mystorage/audio/.ts3ab-skills/radio-search/scripts
+install -o root -g root -m 644 \
+  PluginSources/ChatBridge/skills/radio-search/SKILL.md \
+  PluginSources/ChatBridge/skills/radio-search/API-NOTES.md \
+  /mystorage/audio/.ts3ab-skills/radio-search/
+install -o root -g root -m 755 \
+  PluginSources/ChatBridge/skills/radio-search/scripts/radio_search.py \
+  /mystorage/audio/.ts3ab-skills/radio-search/scripts/
+```
+
+验证（与 bot 同参数的沙箱）：
+
+```bash
+runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox \
+  /usr/bin/python3 /mystorage/audio/.ts3ab-skills/radio-search/scripts/radio_search.py \
+  search 音乐 --country CN --limit 5
+```
+
+播放不归 skill 管：用户明确说“放第几个”时才 `ts3ab-ctl play <地址>`，
+地址必须取自脚本上一次输出。已用 ffmpeg 实测这些流（`-t 2 -f null -`）
+能被解码，即 bot 的 FfmpegProducer 能接。探测通过只代表当刻可达，
+电台流会中途失效。
 
 ### 为什么绕了这几步
 
