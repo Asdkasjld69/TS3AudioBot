@@ -411,6 +411,51 @@ python3 .../playlists/scripts/list_playlists.py <名字>   # 展开曲目，可�
 路径穿越（`../bot.toml`）被拒。播放状态走 `bot-control` 的 `status`；
 它只给当前曲目，不给来源歌单，所以“当前播的是哪个歌单”要靠曲名反查。
 
+### B 站搜索（`bilibili-search`）
+
+让 bot 能在聊天里搜 B 站视频/UP 主/番剧/直播，并给出 BV 号与链接；
+用户明确要求播放时再交给 `bot-control` 的 `ts3ab-ctl play`。
+
+数据全部来自 `api.bilibili.com` 的公开接口，游客态可用：脚本先取
+`buvid3` 游客 cookie，再用 `/x/web-interface/nav` 的 `wbi_img` 做 WBI 签名，
+搜索先试 `/x/web-interface/wbi/search/type`，一旦拿到风控占位（`code=0`
+但 `data` 里只有 `v_voucher`）立即降级到无签名的
+`/x/web-interface/search/type`；两者对公开数据都可用，后者现在是主路径。
+不登录、不写操作、不下载媒体。
+
+```
+python3 .../bilibili-search/scripts/bili_search.py search <关键词> [--type video|user|live|bangumi|film|all]
+python3 .../bilibili-search/scripts/bili_search.py hot | rank | popular
+python3 .../bilibili-search/scripts/bili_search.py video|related <BV号|链接>
+```
+
+接口清单、参数、实测可用性与风控限制记录在同目录 `API-NOTES.md`。
+其中的“不可用”项（UP 主空间投稿 `-352`、专栏搜索 `v_voucher` 等）是
+游客态的硬限制，不要试图绕过。
+
+仓库里的源在 `PluginSources/ChatBridge/skills/bilibili-search/`；部署时
+整个目录以 `root:root` 755 拷进 `skills_dir`（模型只读）：
+
+```bash
+install -d -o root -g root -m 755 \
+  /mystorage/audio/.ts3ab-skills/bilibili-search/scripts
+install -o root -g root -m 644 \
+  PluginSources/ChatBridge/skills/bilibili-search/SKILL.md \
+  PluginSources/ChatBridge/skills/bilibili-search/API-NOTES.md \
+  /mystorage/audio/.ts3ab-skills/bilibili-search/
+install -o root -g root -m 755 \
+  PluginSources/ChatBridge/skills/bilibili-search/scripts/bili_search.py \
+  /mystorage/audio/.ts3ab-skills/bilibili-search/scripts/
+```
+
+无需重启 bot：codewhale 每次 `exec` 都重新读取 `skills_dir`。验证：
+
+```bash
+runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox \
+  /usr/bin/python3 /mystorage/audio/.ts3ab-skills/bilibili-search/scripts/bili_search.py \
+  search 孤独摇滚 --limit 3
+```
+
 ### 为什么绕了这几步
 
 三个看似更直接的方案都被运行时拒绝，逐条实测：
