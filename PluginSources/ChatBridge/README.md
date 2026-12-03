@@ -169,12 +169,22 @@ ts3ab-ctl tts volume +10 | -10       # 增量；不带数字则报告当前值
   拉数据，用墙钟计时会漂移，短缓冲还会让淡入提前结束；按样本推进则
   「0.5 秒」永远等于 0.5 秒的音频。淡入在 `MusicVolumeProducer` 里逐样本
   插值，结束时精确落在目标增益上（避免浮点残差在下次压低时留下微小的咔哒）。
+- **声道数必须算进去**：`ApplyGain` 每消耗一个 `short` 推进一步，而音乐源是
+  交错立体声，所以时长换算要乘声道数。这一项最初漏了，标称 0.5 秒的淡入
+  实际只有 250ms（24000 个 short = 12000 帧）。`MusicVolumeProducer.Channels`
+  由 `Player` 从 `FfmpegProducer.Channels` 传入；离线探针实测为 480ms
+  （按 20ms 块推进的量化误差）。
 
 `volume` 命令只管音乐：音量已从共享的 `VolumePipe` 移到只包住音乐源的
 `MusicVolumeProducer`，所以把音乐调到 0 时人声照常可闻。压低走独立的
 `MusicDuckFactor`，不写 `Player.Volume`，因此播报中说「音量 +10」仍按设定值
 计算（50 → 60，而不是 25.6 → 35.6）。连续播报用引用计数，只有最后一段
 结束才恢复，中间那段不会把音乐顶回来。
+
+均衡器在 duck 与淡入期间都冻结增益：`MusicDuckFactor` 在淡入开始那一瞬
+就已经是 1（ramp 在 `MusicVolumeProducer` 里还跑着），所以只看它会漏掉
+整段淡入，`AdaptiveEqualizerPipe` 就会跟着上升的电平去削减，把 0.5 秒的
+斜坡吃回去。现在判据是 `duckFactor < 1 || MusicVolume.IsRamping`。
 
 `tts volume` 只管人声，不影响 `!volume`，反之亦然：两者是两条独立的增益，
 在 `PassiveMergePipe` 里各自生效后才相加。数值按 0-100 钳制，`+N/-N`

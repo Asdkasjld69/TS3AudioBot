@@ -115,7 +115,10 @@ namespace AdaptiveVolumeEqualizer
 			try
 			{
 				pipe.UserVolumeFactor = AudioValues.HumanVolumeToFactor(player.Volume);
-				pipe.HoldGain = player.MusicDuckFactor < 0.999f;
+				// Hold while an announcement ducks the music *and* while the music is
+				// fading back up: MusicDuckFactor is already 1 the instant the fade
+				// starts, so checking it alone would let the AGC chase the rising ramp.
+				pipe.HoldGain = player.MusicDuckFactor < 0.999f || player.MusicVolume.IsRamping;
 			}
 			catch
 			{

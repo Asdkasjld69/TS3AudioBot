@@ -63,6 +63,9 @@ namespace TS3AudioBot.Audio
 			EncoderPipe = new EncoderPipe(SendCodec) { Bitrate = ScaleBitrate(config.Audio.Bitrate) };
 			// Fades are counted in samples, so the wrapper needs the output rate.
 			MusicVolume.SampleRate = EncoderPipe.SampleRate;
+			// ...and the channel count: the music source is interleaved stereo, and a
+			// ramp step consumes one short, so without this a 0.5 s fade lasts 0.25 s.
+			MusicVolume.Channels = FfmpegProducer.Channels;
 			TimePipe = new PreciseTimedPipe(EncoderPipe, id) { ReadBufferSize = EncoderPipe.PacketSize };
 			MergePipe = new PassiveMergePipe();
 

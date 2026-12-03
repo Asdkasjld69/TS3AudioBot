@@ -41,6 +41,11 @@ namespace TS3AudioBot.Audio
 		/// <summary>Per-sample increment while <see cref="rampSamplesLeft"/> > 0.</summary>
 		private float rampStep;
 		private int sampleRate = 48000;
+		/// <summary>Channels in the interleaved stream this wrapper sees.
+		/// Defaults to mono so a producer that is never told otherwise keeps the
+		/// original "one ramp step per short" behaviour; Player sets it from the
+		/// music source (stereo).</summary>
+		private int channels = 1;
 
 		/// <summary>The music source this wrapper currently feeds from. May be null.</summary>
 		public IAudioPassiveProducer? Inner
@@ -54,6 +59,23 @@ namespace TS3AudioBot.Audio
 		{
 			get { lock (gainLock) return sampleRate; }
 			set { lock (gainLock) sampleRate = value > 0 ? value : 48000; }
+		}
+
+		/// <summary>
+		/// Interleaved channel count of the stream being scaled. A ramp advances one
+		/// step per <em>short</em>, so the duration has to be multiplied by this or a
+		/// stereo stream finishes the fade in half the requested time.
+		/// </summary>
+		public int Channels
+		{
+			get { lock (gainLock) return channels; }
+			set { lock (gainLock) channels = value > 0 ? value : 1; }
+		}
+
+		/// <summary>True while a fade is in progress (used to freeze downstream AGC).</summary>
+		public bool IsRamping
+		{
+			get { lock (gainLock) return rampSamplesLeft > 0; }
 		}
 
 		/// <summary>
@@ -88,7 +110,7 @@ namespace TS3AudioBot.Audio
 			{
 				target = clamped;
 
-				var samples = (long)(duration.TotalSeconds * sampleRate);
+				var samples = (long)(duration.TotalSeconds * sampleRate * channels);
 				if (samples <= 0 || Math.Abs(clamped - gain) < 1e-4f)
 				{
 					gain = clamped;
