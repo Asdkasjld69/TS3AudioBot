@@ -116,11 +116,16 @@ namespace TS3AudioBot.Audio
 				// Set events
 				source.OnSongEnd += TriggerSongEnd;
 				source.OnSongUpdated += TriggerSongUpdated;
-				// Route the source through the volume wrapper instead of adding it
-				// to the mix directly, so volume only ever affects music.
-				MusicVolume.Inner = source;
-				CurrentPlayerSource = source;
 			}
+			// Always (re)attach the wrapper. Stop() detaches it (Inner = null) so a
+			// disposed producer cannot keep feeding the mix, but it deliberately leaves
+			// CurrentPlayerSource set -- and the next play usually reuses the same
+			// FfmpegProducer instance, so the reference check above skips both. Left
+			// inside the if, that leaves Inner null: MusicVolumeProducer.Read returns 0,
+			// the read loop returns immediately, and ffmpeg blocks forever on pipe_write
+			// while the position stays at 0:00.
+			MusicVolume.Inner = source;
+			CurrentPlayerSource = source;
 			// Start Ticker
 			TimePipe.AudioTimer.Reset();
 			TimePipe.Paused = false;
