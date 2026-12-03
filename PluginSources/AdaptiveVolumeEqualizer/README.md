@@ -42,7 +42,7 @@ T」，不改变 T 本身，所以自适应它们是安全的——前提是**�
 
 - 任何修改命令（`on`/`off`/`toggle`/`target`/`maxgain`/`adaptive`）成功后立即写盘，写入采用
   「临时文件 + 替换」，避免中途崩溃留下半截文件。
-- 插件 `Initialize()` 时读回，因此重启 bot 或 `!plugin load` 重载后参数保持不变。
+- 插件 `Initialize()` 时读回，因此重启 bot 或卸载后重新加载插件（见「部署」）参数保持不变。
 - 读取时按命令的合法范围钳制（`target` −30..0、`maxgain` 3..30），文件缺失或损坏则回退到
   源码默认值并记一条 warn 日志，不影响插件加载。
 - 文件位置由 `ts3audiobot.toml` 的 `plugins.path` 决定，与该配置项相同的基准目录解析，
@@ -64,7 +64,7 @@ MergePipe -> TimePipe -> CheckActivePipe -> StallCheckPipe -> [Equalizer] -> Vol
 必须在 `VolumePipe` 之前：否则归一化会把用户用 `!volume` 设的音量一并归一化掉。`Dispose` 时会把
 管线接回原样。
 
-## 部署（替代旧插件）
+## 部署
 
 插件目录由 `ts3audiobot.toml` 的 `plugins.path` 指定（当前为 `plugin`，相对运行目录，
 即 `TS3AudioBot/bin/Release/netcoreapp3.1/plugin/`）。
@@ -75,15 +75,27 @@ MergePipe -> TimePipe -> CheckActivePipe -> StallCheckPipe -> [Equalizer] -> Vol
    cp AdaptiveVolumeEqualizerPlugin.cs /mystorage/git-repos/TS3AudioBot/TS3AudioBot/bin/Release/netcoreapp3.1/plugin/
    ```
 
-2. 停用旧插件（**非破坏性**，不删除文件）。`PluginManager` 会忽略带有 `<文件名>.ignore` 的插件：
+2. 让新插件生效：重启服务，或卸载后重新加载（只 `load` 对已激活的插件是空操作）：
 
    ```
-   touch /mystorage/git-repos/TS3AudioBot/TS3AudioBot/bin/Release/netcoreapp3.1/plugin/VolumeEqualizerPlugin.dll.ignore
+   !plugin unload AdaptiveVolumeEqualizerPlugin.cs
+   !plugin load AdaptiveVolumeEqualizerPlugin.cs
    ```
 
-   必须停用旧的：两个插件都会注册 `equalizer` 命令，同时启用会因命令冲突导致其中一个加载失败。
+   重载会重建音频管线，正在播放的歌会短暂中断，自适应统计与当前增益归零重收敛；
+   用户参数因已持久化而保留。
 
-3. 让新插件生效：重启服务，或在聊天里 `!plugin load AdaptiveVolumeEqualizerPlugin.cs`。
+### 仅从旧版本升级时需要
+
+如果目标环境里还放着旧的 `VolumeEqualizerPlugin.dll`，必须先停用它——两个插件都会注册
+`equalizer` 命令，同时启用会因命令冲突导致其中一个加载失败。`PluginManager` 会忽略带有
+`<文件名>.ignore` 的插件：
+
+```
+touch <plugin 目录>/VolumeEqualizerPlugin.dll.ignore
+```
+
+新部署无需此步；确认新插件工作正常后可连同 `.dll` / `.pdb` / `.ignore` 一并删除。
 
 ## 可选：预编译成 DLL
 
