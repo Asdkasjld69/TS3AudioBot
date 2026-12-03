@@ -66,13 +66,14 @@ MergePipe -> TimePipe -> CheckActivePipe -> StallCheckPipe -> [Equalizer] -> Vol
 
 ## 部署
 
-插件目录由 `ts3audiobot.toml` 的 `plugins.path` 指定（当前为 `plugin`，相对运行目录，
-即 `TS3AudioBot/bin/Release/netcoreapp3.1/plugin/`）。
+下文路径均相对**仓库根目录**。插件目录由 `ts3audiobot.toml` 的 `plugins.path` 指定
+（当前为 `plugin`，相对运行目录），即 `TS3AudioBot/bin/Release/netcoreapp3.1/plugin/`。
 
-1. 复制源码到插件目录：
+1. 复制源码到插件目录（在仓库根执行）：
 
    ```
-   cp AdaptiveVolumeEqualizerPlugin.cs /mystorage/git-repos/TS3AudioBot/TS3AudioBot/bin/Release/netcoreapp3.1/plugin/
+   cp PluginSources/AdaptiveVolumeEqualizer/AdaptiveVolumeEqualizerPlugin.cs \
+      TS3AudioBot/bin/Release/netcoreapp3.1/plugin/
    ```
 
 2. 让新插件生效：重启服务，或卸载后重新加载（只 `load` 对已激活的插件是空操作）：
@@ -92,7 +93,7 @@ MergePipe -> TimePipe -> CheckActivePipe -> StallCheckPipe -> [Equalizer] -> Vol
 `<文件名>.ignore` 的插件：
 
 ```
-touch <plugin 目录>/VolumeEqualizerPlugin.dll.ignore
+touch TS3AudioBot/bin/Release/netcoreapp3.1/plugin/VolumeEqualizerPlugin.dll.ignore
 ```
 
 新部署无需此步；确认新插件工作正常后可连同 `.dll` / `.pdb` / `.ignore` 一并删除。
@@ -103,8 +104,8 @@ touch <plugin 目录>/VolumeEqualizerPlugin.dll.ignore
 `AdaptiveVolumeEqualizer.csproj` 预编译：
 
 ```
-dotnet build AdaptiveVolumeEqualizer.csproj -c Release -o out
-cp out/AdaptiveVolumeEqualizerPlugin.dll <plugin 目录>/
+dotnet build PluginSources/AdaptiveVolumeEqualizer/AdaptiveVolumeEqualizer.csproj -c Release -o out
+cp out/AdaptiveVolumeEqualizerPlugin.dll TS3AudioBot/bin/Release/netcoreapp3.1/plugin/
 ```
 
 该 csproj 通过 `BinDir` 属性引用已部署的 `TS3AudioBot.dll` / `TSLib.dll`，需要把 `BinDir`
