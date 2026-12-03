@@ -35,6 +35,24 @@ T」，不改变 T 本身，所以自适应它们是安全的——前提是**�
 - `!equalizer adaptive on|off|toggle` — 自适应参数开关
 - `!equalizer reset` — 手动清空自适应统计
 
+## 参数持久化
+
+用户可调的四个参数（开关 `enabled`、`adaptive`、`target`、`maxgain`）会持久化到插件目录下的
+`AdaptiveVolumeEqualizer.settings.json`：
+
+- 任何修改命令（`on`/`off`/`toggle`/`target`/`maxgain`/`adaptive`）成功后立即写盘，写入采用
+  「临时文件 + 替换」，避免中途崩溃留下半截文件。
+- 插件 `Initialize()` 时读回，因此重启 bot 或 `!plugin load` 重载后参数保持不变。
+- 读取时按命令的合法范围钳制（`target` −30..0、`maxgain` 3..30），文件缺失或损坏则回退到
+  源码默认值并记一条 warn 日志，不影响插件加载。
+- 文件位置由 `ts3audiobot.toml` 的 `plugins.path` 决定，与该配置项相同的基准目录解析，
+  所以和插件文件永远在同一目录。
+
+**不持久化**的是运行时量：当前增益、自适应算出的 effective maxgain、每曲重置的噪声底/峰值统计。
+这些本来就是随素材变化的派生值，固化没有意义。
+
+恢复出厂值：删除该 JSON 文件后重载插件。
+
 ## 在管线中的位置
 
 插在 `Player.StallCheckPipe` 与 `Player.VolumePipe` **之间**：
@@ -84,5 +102,7 @@ cp out/AdaptiveVolumeEqualizerPlugin.dll <plugin 目录>/
 
 - 已验证：源码用 .NET SDK 针对已部署的 `TS3AudioBot.dll`/`TSLib.dll` 编译通过（0 警告 0 错误），
   即所有类型引用、方法签名、命令属性与 C# 8 语法均正确。
-- 未验证：实际音频听感与自适应收敛效果（需要启动 bot 播放真实曲目）；`.cs` 运行时编译在本机
-  环境是否可用（本机未启动 bot 实测）。
+- 已验证（运行实例）：`target -18` 与 `maxgain 5` 改完 unload+load 后仍保留，设置文件内容与状态一致；
+  恢复的 `maxgain` 在重载后立刻作为生效上限，无需等自适应收敛。
+- 未验证：进程级重启（与本轮验证的插件重载走同一 `Initialize()` 路径）；实际音频听感与自适应收敛
+  效果（需要播放真实曲目）；`.cs` 运行时编译在本机环境是否可用。

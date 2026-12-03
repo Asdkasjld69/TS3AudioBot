@@ -16,12 +16,16 @@
 
 using System;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Newtonsoft.Json;
+using NLog;
 using TS3AudioBot.Audio;
 using TS3AudioBot.CommandSystem;
+using TS3AudioBot.Config;
 using TS3AudioBot.Plugins;
 using TSLib.Audio;
 using TSLib.Helper;
@@ -30,20 +34,25 @@ namespace AdaptiveVolumeEqualizer
 {
 	public sealed class AdaptiveVolumeEqualizerPlugin : IBotPlugin
 	{
+		private static readonly Logger Log = LogManager.GetCurrentClassLogger();
+		private const string SettingsFileName = "AdaptiveVolumeEqualizer.settings.json";
+
 		private readonly Player player;
 		private readonly PlayManager playManager;
 		private readonly EqualizerSettings settings;
 		private readonly AdaptiveEqualizerPipe pipe;
+		private readonly string settingsFile;
 
 		private IAudioPassiveConsumer? restoreDownstream;
 		private bool initialized;
 
-		public AdaptiveVolumeEqualizerPlugin(Player player, PlayManager playManager)
+		public AdaptiveVolumeEqualizerPlugin(Player player, PlayManager playManager, ConfRoot confRoot)
 		{
 			this.player = player ?? throw new ArgumentNullException(nameof(player));
 			this.playManager = playManager ?? throw new ArgumentNullException(nameof(playManager));
 			settings = new EqualizerSettings();
 			pipe = new AdaptiveEqualizerPipe(settings);
+			settingsFile = ResolveSettingsFile(confRoot);
 		}
 
 		public void Initialize()
@@ -51,6 +60,13 @@ namespace AdaptiveVolumeEqualizer
 			if (initialized)
 				return;
 			initialized = true;
+
+			// Restore the last persisted knobs before the pipe starts running.
+			LoadSettings();
+			// Start the adaptive bound at the user's limit instead of the hardcoded
+			// default, so a restored (lower) maxgain is respected from the first block
+			// rather than after the controller slowly converges.
+			pipe.SeedEffectiveMaxGain(settings.MaxGainDb);
 
 			// Insert between the stall check and the user volume pipe: loudness is
 			// normalized first, then the user's volume is applied on top of it.
@@ -104,6 +120,7 @@ namespace AdaptiveVolumeEqualizer
 		public string CommandOn()
 		{
 			settings.Enabled = true;
+			SaveSettings();
 			return "Equalizer on.";
 		}
 
@@ -111,6 +128,7 @@ namespace AdaptiveVolumeEqualizer
 		public string CommandOff()
 		{
 			settings.Enabled = false;
+			SaveSettings();
 			return "Equalizer off.";
 		}
 
@@ -118,6 +136,7 @@ namespace AdaptiveVolumeEqualizer
 		public string CommandToggle()
 		{
 			settings.Enabled = !settings.Enabled;
+			SaveSettings();
 			return "Equalizer " + (settings.Enabled ? "on." : "off.");
 		}
 
@@ -128,6 +147,7 @@ namespace AdaptiveVolumeEqualizer
 			if (db < -30f || db > 0f)
 				throw new CommandException("Target loudness must be between -30 and 0 dBFS.", CommandExceptionReason.CommandError);
 			settings.TargetDb = db;
+			SaveSettings();
 			return "Target loudness set to " + Db(db) + " dBFS.";
 		}
 
@@ -138,6 +158,11 @@ namespace AdaptiveVolumeEqualizer
 			if (db < 3f || db > 30f)
 				throw new CommandException("Max gain must be between 3 and 30 dB.", CommandExceptionReason.CommandError);
 			settings.MaxGainDb = db;
+			// Reflect the new limit right away; the loudness controller only runs on
+			// audio blocks, so without this the displayed/applied bound would lag
+			// until the next song produces samples.
+			pipe.SeedEffectiveMaxGain(db);
+			SaveSettings();
 			return "Max gain set to " + Db(db) + " dB.";
 		}
 
@@ -148,12 +173,15 @@ namespace AdaptiveVolumeEqualizer
 			{
 			case "on":
 				settings.Adaptive = true;
+				SaveSettings();
 				return "Adaptive parameters on.";
 			case "off":
 				settings.Adaptive = false;
+				SaveSettings();
 				return "Adaptive parameters off.";
 			case "toggle":
 				settings.Adaptive = !settings.Adaptive;
+				SaveSettings();
 				return "Adaptive parameters " + (settings.Adaptive ? "on." : "off.");
 			default:
 				throw new CommandException("Expected 'on' or 'off'.", CommandExceptionReason.CommandError);
@@ -176,6 +204,86 @@ namespace AdaptiveVolumeEqualizer
 
 		private static string Db(float value, bool signed = false)
 			=> value.ToString(signed ? "+0.#;-0.#;0" : "0.#", CultureInfo.InvariantCulture);
+
+		// ------------------------------------------------------------- persistence
+
+		// The settings live next to the plugin so they travel with the deployment.
+		// Relative paths in the config are resolved against the process working
+		// directory, which is how the plugin loader itself resolves the folder.
+		private static string ResolveSettingsFile(ConfRoot? confRoot)
+		{
+			var dir = confRoot?.Plugins?.Path?.Value;
+			if (string.IsNullOrWhiteSpace(dir))
+				dir = "plugin";
+			if (!Path.IsPathRooted(dir))
+				dir = Path.Combine(Directory.GetCurrentDirectory(), dir);
+			return Path.Combine(dir, SettingsFileName);
+		}
+
+		private void LoadSettings()
+		{
+			try
+			{
+				if (!File.Exists(settingsFile))
+					return;
+
+				var loaded = JsonConvert.DeserializeObject<EqualizerSettingsFile>(File.ReadAllText(settingsFile));
+				if (loaded is null)
+					return;
+
+				settings.TargetDb = ClampDb(loaded.TargetDb, -30f, 0f);
+				settings.MaxGainDb = ClampDb(loaded.MaxGainDb, 3f, 30f);
+				settings.Adaptive = loaded.Adaptive;
+				settings.Enabled = loaded.Enabled;
+				Log.Info("Loaded equalizer settings from {0}", settingsFile);
+			}
+			catch (Exception ex)
+			{
+				Log.Warn(ex, "Could not load equalizer settings from {0}, keeping defaults.", settingsFile);
+			}
+		}
+
+		private void SaveSettings()
+		{
+			try
+			{
+				var data = new EqualizerSettingsFile
+				{
+					Enabled = settings.Enabled,
+					Adaptive = settings.Adaptive,
+					TargetDb = settings.TargetDb,
+					MaxGainDb = settings.MaxGainDb,
+				};
+
+				var dir = Path.GetDirectoryName(settingsFile);
+				if (!string.IsNullOrEmpty(dir))
+					Directory.CreateDirectory(dir);
+
+				// Write then swap so a crash mid-write cannot leave a truncated file.
+				var tmp = settingsFile + ".tmp";
+				File.WriteAllText(tmp, JsonConvert.SerializeObject(data, Formatting.Indented));
+				if (File.Exists(settingsFile))
+					File.Replace(tmp, settingsFile, null);
+				else
+					File.Move(tmp, settingsFile);
+			}
+			catch (Exception ex)
+			{
+				Log.Warn(ex, "Could not save equalizer settings to {0}.", settingsFile);
+			}
+		}
+
+		private static float ClampDb(float value, float lo, float hi)
+			=> value < lo ? lo : (value > hi ? hi : value);
+	}
+
+	/// <summary>On-disk form of the user-facing knobs. Missing fields keep their defaults.</summary>
+	internal sealed class EqualizerSettingsFile
+	{
+		public bool Enabled { get; set; } = true;
+		public bool Adaptive { get; set; } = true;
+		public float TargetDb { get; set; } = -16f;
+		public float MaxGainDb { get; set; } = 15f;
 	}
 
 	/// <summary>Parameters shared between the command thread and the audio thread.</summary>
@@ -250,6 +358,13 @@ namespace AdaptiveVolumeEqualizer
 		public float EffectiveMaxGainDb => reportedEffectiveMaxGainDb;
 
 		public void RequestReset() => Interlocked.Exchange(ref settings.ResetRequested, 1);
+
+		/// <summary>Sets the initial adaptive bound so a restored maxgain applies immediately.</summary>
+		public void SeedEffectiveMaxGain(float maxGainDb)
+		{
+			effectiveMaxGainDb = maxGainDb;
+			reportedEffectiveMaxGainDb = maxGainDb;
+		}
 
 		public void Write(Span<byte> data, Meta? meta)
 		{
