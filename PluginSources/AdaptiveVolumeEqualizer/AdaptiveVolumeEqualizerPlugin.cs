@@ -45,6 +45,7 @@ namespace AdaptiveVolumeEqualizer
 
 		private IAudioPassiveConsumer? restoreDownstream;
 		private bool initialized;
+		private Timer? upstreamGainSampler;
 
 		public AdaptiveVolumeEqualizerPlugin(Player player, PlayManager playManager, ConfRoot confRoot)
 		{
@@ -63,21 +64,26 @@ namespace AdaptiveVolumeEqualizer
 
 			// Restore the last persisted knobs before the pipe starts running.
 			LoadSettings();
-			// Start the adaptive bound at the user's limit instead of the hardcoded
-			// default, so a restored (lower) maxgain is respected from the first block
-			// rather than after the controller slowly converges.
-			pipe.SeedEffectiveMaxGain(settings.MaxGainDb);
+			// Start conservative: the ceiling is decided from the track's own level on
+			// the next track start (Process reset). A track already playing when the
+			// plugin reloads keeps this safe bound instead of a 15 dB boost.
+			pipe.SeedEffectiveMaxGain(Math.Min(settings.MaxGainDb, settings.MinAdaptiveMaxGainDb));
 
-			// Insert between the stall check and the user volume pipe: loudness is
-			// normalized first, then the user's volume is applied on top of it.
-			// Inserting after the volume pipe would let normalization cancel the
-			// user volume, so upstream must be the stall check.
+			// Insert between the stall check and the encoder. Music volume now lives on
+			// the source (MusicVolumeProducer), so this pipe runs *after* it: the target
+			// is shifted by the user volume (sampled below) so normalizing can no
+			// longer cancel `!volume` or the announcement duck.
 			var upstream = player.StallCheckPipe;
 			restoreDownstream = upstream.OutStream;
 			pipe.OutStream = restoreDownstream;
 			upstream.OutStream = pipe;
 
 			playManager.BeforeResourceStarted += OnBeforeResourceStarted;
+
+			// The pipe sits after MusicVolumeProducer, so it has to know the user
+			// volume (and whether an announcement is ducking the music). Sampling from
+			// a timer keeps the Player gain lock off the audio thread.
+			upstreamGainSampler = new Timer(_ => SampleUpstreamGain(), null, 0, 500);
 		}
 
 		public void Dispose()
@@ -85,6 +91,9 @@ namespace AdaptiveVolumeEqualizer
 			if (!initialized)
 				return;
 			initialized = false;
+
+			upstreamGainSampler?.Dispose();
+			upstreamGainSampler = null;
 
 			playManager.BeforeResourceStarted -= OnBeforeResourceStarted;
 
@@ -98,6 +107,20 @@ namespace AdaptiveVolumeEqualizer
 			// Every track starts with clean adaptive statistics.
 			pipe.RequestReset();
 			return Task.CompletedTask;
+		}
+
+		/// <summary>Feeds the pipe the upstream gains it must not normalize away.</summary>
+		private void SampleUpstreamGain()
+		{
+			try
+			{
+				pipe.UserVolumeFactor = AudioValues.HumanVolumeToFactor(player.Volume);
+				pipe.HoldGain = player.MusicDuckFactor < 0.999f;
+			}
+			catch
+			{
+				// A fault in the sampler must never take down playback.
+			}
 		}
 
 		// ---------------------------------------------------------------- commands
@@ -313,6 +336,11 @@ namespace AdaptiveVolumeEqualizer
 
 		/// <summary>Set to 1 to ask the audio thread to reset its adaptive state.</summary>
 		public int ResetRequested;
+
+		// Upstream gain the pipe sits behind: MusicVolumeProducer (user volume) and,
+		// during announcements, its duck factor. See AdaptiveEqualizerPipe.Process.
+		public volatile float UserVolumeFactor = 1f;
+		public volatile bool HoldGain;
 	}
 
 	/// <summary>
@@ -331,7 +359,6 @@ namespace AdaptiveVolumeEqualizer
 		private const double PeakDecayDbPerSec = 6.0;
 		private const double AdaptIntervalSec = 1.0;
 		private const double AdaptStep = 0.25;          // rate limit toward the new bound
-		private const double AdaptHysteresisDb = 0.5;
 		private const double MinReleaseSec = 0.3;
 		private const double MaxReleaseSec = 2.5;
 
@@ -358,6 +385,20 @@ namespace AdaptiveVolumeEqualizer
 		public float EffectiveMaxGainDb => reportedEffectiveMaxGainDb;
 
 		public void RequestReset() => Interlocked.Exchange(ref settings.ResetRequested, 1);
+
+		/// <summary>Gain already applied upstream by the user volume (1 = none).</summary>
+		public float UserVolumeFactor
+		{
+			get => settings.UserVolumeFactor;
+			set => settings.UserVolumeFactor = value < 1e-4f ? 1e-4f : (value > 1f ? 1f : value);
+		}
+
+		/// <summary>Freeze gain and level tracking (an announcement is ducking the music).</summary>
+		public bool HoldGain
+		{
+			get => settings.HoldGain;
+			set => settings.HoldGain = value;
+		}
 
 		/// <summary>Sets the initial adaptive bound so a restored maxgain applies immediately.</summary>
 		public void SeedEffectiveMaxGain(float maxGainDb)
@@ -399,12 +440,25 @@ namespace AdaptiveVolumeEqualizer
 			double levelDb = 20.0 * Math.Log10(Math.Sqrt(sum / samples.Length) + 1e-9);
 			if (levelDb < MinDb) levelDb = MinDb;
 
+			// The pipe sits *after* MusicVolumeProducer, so the signal it sees already
+			// carries the user's volume. Normalizing that away would undo `!volume`
+			// (and every announcement's duck), so the target moves with that gain.
+			double userFactor = settings.UserVolumeFactor;
+			if (userFactor < 1e-4) userFactor = 1e-4;
+			double userDb = 20.0 * Math.Log10(userFactor);
+
 			// 2) If a reset was requested, forget the per-track statistics first.
 			if (Interlocked.Exchange(ref settings.ResetRequested, 0) != 0)
 			{
 				noiseFloorDb = levelDb;
 				peakDb = levelDb;
 				adaptAccum = 0.0;
+				// Carry no gain or level estimate across the track boundary: the next
+				// track starts from its own first block, not from wherever the previous
+				// one ended (usually a quiet outro, which used to leave a boost behind).
+				smoothedLevelDb = levelDb;
+				effectiveMaxGainDb = Clamp(settings.NoiseCeilingDb - levelDb, settings.MinAdaptiveMaxGainDb, settings.MaxGainDb);
+				currentGainDb = Clamp((settings.TargetDb + userDb) - levelDb, -settings.MaxCutDb, effectiveMaxGainDb);
 			}
 
 			// 3) Slow adaptation of the constraint parameters (uses the raw level,
@@ -420,19 +474,23 @@ namespace AdaptiveVolumeEqualizer
 			double levelForSmoothing = gated ? settings.GateDb : levelDb;
 
 			// 5) Smooth the level (attack when it rises, release when it falls).
+			//    Frozen while an announcement holds the gain: the ducked music would
+			//    otherwise drag the estimate down and the AGC would fight the duck.
+			bool hold = settings.HoldGain;
 			double levelTau = levelDb > smoothedLevelDb ? settings.RmsAttack : settings.RmsRelease;
-			smoothedLevelDb = Smooth(smoothedLevelDb, levelForSmoothing, dt, levelTau);
+			if (!hold)
+				smoothedLevelDb = Smooth(smoothedLevelDb, levelForSmoothing, dt, levelTau);
 
-			// 6) Desired gain: bring the smoothed level to the fixed target, but never
-			//    boost more than the (possibly adapted) maximum, and never cut more
-			//    than MaxCutDb.
-			double desiredGainDb = settings.TargetDb - smoothedLevelDb;
+			// 6) Desired gain: bring the smoothed level to the target (shifted by the
+			//    user's own volume), but never boost more than the (possibly adapted)
+			//    maximum, and never cut more than MaxCutDb.
+			double desiredGainDb = (settings.TargetDb + userDb) - smoothedLevelDb;
 			desiredGainDb = Math.Min(desiredGainDb, effectiveMaxGainDb);
 			desiredGainDb = Math.Max(desiredGainDb, -settings.MaxCutDb);
 
-			// 7) Smooth the gain itself (held while gated). Cutting (signal got louder)
-			//    reacts faster than boosting (signal got quieter) - the usual AGC convention.
-			if (!gated)
+			// 7) Smooth the gain itself (held while gated or ducked). Cutting reacts
+			//    faster than boosting - the usual AGC convention.
+			if (!gated && !hold)
 			{
 				double gainTau = desiredGainDb < currentGainDb ? settings.GainAttack : settings.GainRelease;
 				currentGainDb = Smooth(currentGainDb, desiredGainDb, dt, gainTau);
@@ -467,13 +525,9 @@ namespace AdaptiveVolumeEqualizer
 				return;
 			adaptAccum = 0.0;
 
-			// Boost limit: keep the amplified noise floor below NoiseCeilingDb.
-			double byNoise = settings.NoiseCeilingDb - noiseFloorDb;
-			double targetMax = Math.Min(settings.MaxGainDb, byNoise);
-			targetMax = Math.Max(settings.MinAdaptiveMaxGainDb, Math.Min(settings.MaxGainDb, targetMax));
-
-			if (Math.Abs(targetMax - effectiveMaxGainDb) > AdaptHysteresisDb)
-				effectiveMaxGainDb += (targetMax - effectiveMaxGainDb) * AdaptStep;
+			// The boost ceiling is fixed once per track (see the reset branch in
+			// Process). Any in-track movement -- up or down -- is heard as the volume
+			// drifting, so only the release time keeps adapting here.
 
 			// Release time: wider dynamics get a longer release to avoid pumping.
 			double dynamicRange = Math.Max(0.0, peakDb - noiseFloorDb);
