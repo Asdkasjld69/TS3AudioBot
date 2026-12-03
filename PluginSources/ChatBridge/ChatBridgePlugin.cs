@@ -56,8 +56,49 @@ namespace ChatBridge
 		// read/ls/grep 是只读检索；load_skill 让内置技能可加载；
 		// bash 用于跑 skill 自带脚本（记忆库、天气查询）。write/edit 仍不下放，
 		// 且 bash 的破坏面被 bwrap 挂载约束在：/mystorage 只读 + ts3ab-bot 可写。
-		private const string AllowedTools = "read,ls,grep,load_skill,bash";
-		private const int MaxTurns = 6;
+		// tool_search 用来把 MCP 工具装进 deferred toolbox：实测 --allowed-tools 里
+		// 只写通配（如 mcp_*）不放行任何 MCP 工具，必须逐个列名，再由 tool_search 装载。
+		private const string CoreTools = "read,ls,grep,load_skill,bash,tool_search";
+		// MCP 工具（/var/lib/ts3ab-codewhale/mcp.json 里那两台 server 的导出）。
+		// 名单由 `CODEWHALE_HOME=/var/lib/ts3ab-codewhale codewhale mcp tools` 生成，
+		// 增删 server 或工具后要同步这里，否则模型看得到配置却调不动。
+		private const string McpTools =
+			"mcp_daily-news_get-36kr-trending," +
+			"mcp_daily-news_get-9to5mac-news," +
+			"mcp_daily-news_get-autohome-trending," +
+			"mcp_daily-news_get-baidu-trending," +
+			"mcp_daily-news_get-bbc-news," +
+			"mcp_daily-news_get-bilibili-rank," +
+			"mcp_daily-news_get-douban-rank," +
+			"mcp_daily-news_get-douyin-trending," +
+			"mcp_daily-news_get-gcores-new," +
+			"mcp_daily-news_get-hupu-trending," +
+			"mcp_daily-news_get-ifanr-news," +
+			"mcp_daily-news_get-infoq-news," +
+			"mcp_daily-news_get-ithome-trending," +
+			"mcp_daily-news_get-kuaishou-trending," +
+			"mcp_daily-news_get-netease-news-trending," +
+			"mcp_daily-news_get-nytimes-news," +
+			"mcp_daily-news_get-smzdm-rank," +
+			"mcp_daily-news_get-so360-trending," +
+			"mcp_daily-news_get-sogou-trending," +
+			"mcp_daily-news_get-sspai-rank," +
+			"mcp_daily-news_get-tencent-news-trending," +
+			"mcp_daily-news_get-thepaper-trending," +
+			"mcp_daily-news_get-theverge-news," +
+			"mcp_daily-news_get-tieba-trending," +
+			"mcp_daily-news_get-toutiao-trending," +
+			"mcp_daily-news_get-weibo-trending," +
+			"mcp_daily-news_get-weread-rank," +
+			"mcp_daily-news_get-xiaohongshu-trending," +
+			"mcp_daily-news_get-xueqiu-trending," +
+			"mcp_daily-news_get-zhihu-trending," +
+			"mcp_heventure-search_get_webpage_content," +
+			"mcp_heventure-search_web_search";
+		private const string AllowedTools = CoreTools + "," + McpTools;
+		// MCP 工具要靠 tool_search 装进 deferred toolbox（软上限 8 个），
+		// 一次提问常要「搜工具 → 调工具 → 作答」，6 轮太紧。
+		private const int MaxTurns = 8;
 		private const int ReplyChunkBytes = 900;
 		private const int MaxConcurrent = 1;
 		private const int MaxPromptChars = 800;
@@ -71,6 +112,8 @@ namespace ChatBridge
 		private const int TtsSampleRate = 24000;
 		// 播报文本上限：正常回答 ≤200 字，这里留足余量但挡住整篇长文。
 		private const int TtsMaxChars = 1000;
+		// 播报音量的持久化位置（插件目录），与 AdaptiveVolumeEqualizer 同一约定。
+		private const string SettingsFileName = "ChatBridge.settings.json";
 		private static readonly TimeSpan TtsSynthesizeTimeout = TimeSpan.FromSeconds(45);
 		private static readonly string TtsSecretsFile = Path.Combine(HomeDir, "secrets", "secrets.json");
 
@@ -157,10 +200,17 @@ namespace ChatBridge
 			"不要罗列目录清单、目录结构或绝对路径，只引用必要的文件名或行号。" +
 			"不要粘贴整段文件内容、大段代码或命令输出原文。" +
 			"控制 bot 用 ts3ab-ctl：播放用 play/queue/pause/stop 等；" +
+			"查新闻/热榜时，先用 tool_search 搜到对应的 mcp_daily-news_* 工具再调用" +
+			"（知乎/微博/头条/澎湃/IT之家/36 氪/网易/B 站等），只装当次需要的那几个；" +
+			"要上网搜索或读网页正文用 mcp_heventure-search_web_search 与 _get_webpage_content。" +
+			"MCP 接口经常返回占位或空结果（如「数据获取中...」「Loading interface...」、" +
+			"只有一条标题的榜单），遇到就直说没取到，不要用常识补造条目或热度。" +
 			"需要给指定用户发私信时用 ts3ab-ctl send <目标> <内容>，" +
 			"目标是昵称、#clientId 或 uid:；正文要逐字保留就用 send <目标> - 从 stdin 传入。" +
 			"用户明确要求「念出来 / 语音播报 / 读一遍 / 用语音说」时才用 ts3ab-ctl say 播报，不要每条回复都念；" +
 			"音色默认 stella（女声），用户要男声或低沉一些就用 say --voice tide；" +
+			"用户嫌播报太响或太轻时用 ts3ab-ctl tts volume <0-100>（也支持 +N/-N），" +
+			"它与音乐音量独立、会持久化，且不影响 !volume；" +
 			"播报内容不超过 300 字；用户说停下/别念了就用 ts3ab-ctl say stop 打断。" +
 			"语音从 bot 的频道语音通道播出，私聊里的播报频道内其他人也能听到，需要保密时先提醒用户。";
 
@@ -288,6 +338,19 @@ namespace ChatBridge
 		// 语音播报：合成后走与音乐相同的编码/发送链路，播报时暂停音乐，结束后恢复。
 		private readonly TtsSpeaker tts;
 		private readonly RightsBag rightsBag;
+		// 播报音量（0-100）与它的持久化文件。与 <c>!volume</c> 同一套映射，
+		// 但人声不经过音乐音量链，所以单独一份设定。
+		private readonly string settingsFile;
+		private readonly object settingsLock = new object();
+		// 写盘串行化：控制通道的 tts volume 与音量采样器可能同时写同一文件。
+		private readonly object saveLock = new object();
+		private float ttsVolume = 100f;
+		// 音乐音量（0-100）。null = 用户从未改过，沿用 bot.toml 的默认值；
+		// 有值 = 用了一次 !volume / ts3ab-ctl volume，重启后恢复这个值。
+		private float? musicVolume;
+		// 采样基线：上一次看到的 player.Volume，用来发现 !volume 这类不经过插件的改动。
+		private float? volumeBaseline;
+		private Timer? volumeSampler;
 		private readonly SemaphoreSlim gate = new SemaphoreSlim(MaxConcurrent, MaxConcurrent);
 		// 精炼串行执行：不同会话同时到期时排队，避免并发打满模型与记忆库。
 		private readonly SemaphoreSlim distillGate = new SemaphoreSlim(1, 1);
@@ -338,6 +401,7 @@ namespace ChatBridge
 			this.resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
 			var ffmpegPath = confRoot?.Tools.Ffmpeg.Path.Value;
 			tts = new TtsSpeaker(player, playManager, target ?? throw new ArgumentNullException(nameof(target)), ffmpegPath);
+			settingsFile = ResolveSettingsFile(confRoot);
 			rightsBag = new RightsBag(TriggerRight, PasswordRight, PlaylistRight, SendRight);
 		}
 
@@ -350,6 +414,19 @@ namespace ChatBridge
 			if (string.IsNullOrWhiteSpace(selfName))
 				throw new InvalidOperationException("bot.connect.name 为空，无法确定 @ 触发词。");
 			this.selfName = selfName;
+
+			LoadSettings();
+			tts.Volume = ttsVolume;
+			if (musicVolume.HasValue)
+			{
+				// Player.Volume 的 setter 自带 gainLock，且这里还早于任何播放，直接设即可。
+				player.Volume = musicVolume.Value;
+				volumeBaseline = musicVolume.Value;
+			}
+
+			// !volume 是 bot 原生命令，不经过本插件，所以只能采样。
+			// 1 秒一次：人不会在一秒内连续改很多次，落盘延迟最多 1 秒。
+			volumeSampler = new Timer(_ => SampleMusicVolume(), null, 1000, 1000);
 
 			// 裸 @ 形态：前一个字符不能是字母数字（排除 a@Mybot.com 这类邮箱），
 			// 后一个字符必须是行尾、空白或标点（排除 @Mybot2 这类更长昵称）。
@@ -1350,6 +1427,7 @@ namespace ChatBridge
 			case "help":
 				return "status | play <link> | queue <link> | pause | resume | stop\n"
 					+ "next | prev | seek <秒> | volume [0-100|+N|-N]\n"
+					+ "tts volume [0-100|+N|-N]（播报音量，持久化）\n"
 					+ "playlist play <名字> | playlist queue <名字>\n"
 					+ "send <目标> <内容>（目标可为昵称、#clientId 或 uid:...）\n"
 					+ "say [--voice stella|tide] <文本> | say stop（语音播报 / 打断）";
@@ -1398,6 +1476,9 @@ namespace ChatBridge
 				RequireArg(cmd, arg);
 				return await SetVolume(arg).ConfigureAwait(false);
 
+			case "tts":
+				return ControlTts(arg);
+
 			case "playlist":
 				return await PlaylistControl(arg).ConfigureAwait(false);
 
@@ -1444,7 +1525,75 @@ namespace ChatBridge
 
 		private async Task<string> SetVolume(string arg)
 		{
-			var current = player.Volume;
+			var target = ParseVolume(arg, player.Volume);
+			await scheduler.Invoke(() => player.Volume = (float)target).ConfigureAwait(false);
+			// 控制通道的改动立即落盘，不等采样器那 1 秒。
+			RecordMusicVolume((float)target);
+			return "音量已设为 " + target.ToString("0.#") + "。";
+		}
+
+		/// <summary>
+		/// 记下音乐音量并持久化。两条路径都走这里：控制通道/聊天命令（立即）
+		/// 与采样器（发现 <c>!volume</c> 这类外部改动）。
+		/// </summary>
+		private void RecordMusicVolume(float value)
+		{
+			value = (float)Math.Clamp((double)value, 0, 100);
+			lock (settingsLock)
+			{
+				if (musicVolume.HasValue && Math.Abs(musicVolume.Value - value) < 0.05f)
+					return;
+				musicVolume = value;
+				volumeBaseline = value;
+			}
+			SaveSettings();
+		}
+
+		/// <summary>
+		/// 采样 <see cref="Player.Volume"/>。bot 原生的 <c>!volume</c> 直接写播放器，
+		/// 不经过本插件，只能靠比对基线发现改动。
+		/// </summary>
+		private void SampleMusicVolume()
+		{
+			try
+			{
+				var current = player.Volume;
+				float? changed = null;
+				lock (settingsLock)
+				{
+					if (!volumeBaseline.HasValue)
+					{
+						// 首个 tick：只记基线。用户从未调过音量时，文件里不会多出一条记录，
+						// 重启后仍用 bot.toml 的默认值。
+						volumeBaseline = current;
+						return;
+					}
+					if (Math.Abs(volumeBaseline.Value - current) > 0.1f)
+					{
+						volumeBaseline = current;
+						musicVolume = current;
+						changed = current;
+					}
+				}
+				if (changed.HasValue)
+				{
+					Log.Info("ChatBridge: 音乐音量变为 {0:0.#}，已持久化", changed.Value);
+					SaveSettings();
+				}
+			}
+			catch (Exception ex)
+			{
+				// 采样失败不能影响播放。
+				Log.Debug(ex, "ChatBridge: 采样音乐音量失败");
+			}
+		}
+
+		/// <summary>
+		/// 解析 0-100 的音量参数，支持绝对值和 +N/-N 增量。音乐与播报共用一套语义，
+		/// 所以 <c>volume 50</c> 与 <c>tts volume 50</c> 得到同样的衰减。
+		/// </summary>
+		private static double ParseVolume(string arg, double current)
+		{
 			double target;
 			if (arg.StartsWith("+", StringComparison.Ordinal) || arg.StartsWith("-", StringComparison.Ordinal))
 			{
@@ -1458,9 +1607,142 @@ namespace ChatBridge
 					throw new InvalidOperationException("音量需要 0-100 的数字");
 			}
 
-			target = Math.Clamp(target, 0, 100);
-			await scheduler.Invoke(() => player.Volume = (float)target).ConfigureAwait(false);
-			return "音量已设为 " + target.ToString("0.#") + "。";
+			return Math.Clamp(target, 0, 100);
+		}
+
+		/// <summary>
+		/// 播报音量：<c>tts volume</c> 查询，<c>tts volume 60</c> / <c>+10</c> / <c>-10</c> 设置。
+		/// 与音乐音量独立（人声不在音乐音量链上），改动立即持久化。
+		/// 控制通道与 <c>!ttsvolume</c> 共用；权限判定在聊天命令那边做。
+		/// </summary>
+		private string ControlTts(string arg)
+		{
+			var parts = (arg ?? string.Empty).Trim()
+				.Split(new[] { ' ', '\t' }, 2, StringSplitOptions.RemoveEmptyEntries);
+			if (parts.Length == 0 || !parts[0].Equals("volume", StringComparison.OrdinalIgnoreCase))
+				throw new InvalidOperationException("用法：tts volume [0-100|+N|-N]");
+
+			double current;
+			lock (settingsLock)
+				current = ttsVolume;
+
+			if (parts.Length == 1)
+				return "播报音量：" + current.ToString("0.#") + "。";
+
+			return ApplyTtsVolume(ParseVolume(parts[1].Trim(), current));
+		}
+
+		private string ApplyTtsVolume(double target)
+		{
+			lock (settingsLock)
+			{
+				ttsVolume = (float)target;
+				tts.Volume = (float)target;
+			}
+			SaveSettings();
+			return "播报音量已设为 " + target.ToString("0.#") + "。";
+		}
+
+		/// <summary>聊天命令：<c>!ttsvolume</c> 查当前播报音量。</summary>
+		[Command("ttsvolume")]
+		[Usage("", "显示当前播报音量。")]
+		public string CommandTtsVolume() => ControlTts("volume");
+
+		/// <summary>
+		/// 聊天命令：<c>!ttsvolume &lt;0-100&gt;</c> 或 <c>+N/-N</c>。
+		/// 与 <c>!volume</c> 对称：往上调到超过 <c>audio.max_user_volume</c> 时，
+		/// 需要 <c>ts3ab.admin.volume</c> 权限；API 调用（控制通道）不受限，
+		/// 与原生 <c>!volume</c> 的 <c>caller.ApiCall</c> 分支一致。
+		/// </summary>
+		[Command("ttsvolume")]
+		[Usage("<level>", "播报音量，0-100。")]
+		[Usage("+/-<level>", "在当前的播报音量上加减。")]
+		public async Task<string> CommandTtsVolume(ExecutionInformation info, CallerInfo caller, string value)
+		{
+			double current;
+			lock (settingsLock)
+				current = ttsVolume;
+
+			var target = ParseVolume(value.Trim(), current);
+			float maxUserVolume = config.Audio.MaxUserVolume;
+			if (target > maxUserVolume && target > current && !caller.ApiCall
+				&& !await info.HasRights(MainCommands.RightHighVolume).ConfigureAwait(false))
+			{
+				throw new CommandException(
+					"播报音量超过 " + maxUserVolume.ToString("0.#") + " 需要权限 " + MainCommands.RightHighVolume + "。",
+					CommandExceptionReason.CommandError);
+			}
+
+			return ApplyTtsVolume(target);
+		}
+
+		// ── 设置持久化 ────────────────────────────────────
+		// 与 AdaptiveVolumeEqualizer 同一约定：文件放插件目录，随部署走。
+
+		private static string ResolveSettingsFile(ConfRoot? confRoot)
+		{
+			var dir = confRoot?.Plugins?.Path?.Value;
+			if (string.IsNullOrWhiteSpace(dir))
+				dir = "plugin";
+			if (!Path.IsPathRooted(dir))
+				dir = Path.Combine(Directory.GetCurrentDirectory(), dir);
+			return Path.Combine(dir, SettingsFileName);
+		}
+
+		private void LoadSettings()
+		{
+			try
+			{
+				if (!File.Exists(settingsFile))
+					return;
+				var loaded = JsonConvert.DeserializeObject<ChatBridgeSettingsFile>(File.ReadAllText(settingsFile));
+				if (loaded is null)
+					return;
+				ttsVolume = (float)Math.Clamp(loaded.TtsVolume, 0, 100);
+				if (loaded.MusicVolume.HasValue)
+					musicVolume = (float)Math.Clamp(loaded.MusicVolume.Value, 0, 100);
+				Log.Info("ChatBridge: 已载入设置 {0}（播报音量 {1:0.#}{2}）", settingsFile, ttsVolume,
+					musicVolume.HasValue ? "，音乐音量 " + musicVolume.Value.ToString("0.#") : "，音乐音量用默认");
+			}
+			catch (Exception ex)
+			{
+				Log.Warn(ex, "ChatBridge: 读不到设置 {0}，/ 保持默认。", settingsFile);
+			}
+		}
+
+		private void SaveSettings()
+		{
+			try
+			{
+				// 整个写盘过程串行化：采样器与 tts volume 命令可能同时到达。
+				lock (saveLock)
+				{
+					float tts;
+					float? music;
+					lock (settingsLock)
+					{
+						tts = ttsVolume;
+						music = musicVolume;
+					}
+
+					var dir = Path.GetDirectoryName(settingsFile);
+					if (!string.IsNullOrEmpty(dir))
+						Directory.CreateDirectory(dir);
+
+					// 写临时文件再替换，写一半崩溃不会留下半截 JSON。
+					var tmp = settingsFile + ".tmp";
+					File.WriteAllText(tmp, JsonConvert.SerializeObject(
+						new ChatBridgeSettingsFile { TtsVolume = tts, MusicVolume = music }, Formatting.Indented));
+					if (File.Exists(settingsFile))
+						File.Replace(tmp, settingsFile, null);
+					else
+						File.Move(tmp, settingsFile);
+				}
+			}
+			catch (Exception ex)
+			{
+				Log.Warn(ex, "ChatBridge: 写不了设置 {0}。", settingsFile);
+			}
 		}
 
 		/// <summary>
@@ -2283,6 +2565,10 @@ namespace ChatBridge
 			// 属于 best-effort，不影响主流程。
 			FlushPendingTurns();
 			StopControlChannel();
+			// 退出前补一次采样，把最后一个 1 秒窗口里的音量改动落盘。
+			SampleMusicVolume();
+			volumeSampler?.Dispose();
+			volumeSampler = null;
 			try { tts.Dispose(); }
 			catch (Exception ex) { Log.Debug(ex, "ChatBridge: 释放 TTS 失败"); }
 			ts3.OnMessageReceived -= OnMessageReceived;
@@ -2309,8 +2595,8 @@ namespace ChatBridge
 			private static readonly Regex MarkdownMarks = new Regex(@"[`*_#>|]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 			private static readonly Regex LineBreaks = new Regex(@"\s*\n+\s*", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-			// 人声始终满幅：音量只作用于音乐源（Player.MusicVolume），
-			// 人声作为独立音源并入 MergePipe，不在音量链上。
+			// 音乐音量只作用于音乐源（Player.MusicVolume），人声作为独立音源并入
+			// MergePipe，不在那条链上；它的音量由 Volume（tts volume）单独决定。
 			// 播报时把音乐压低一点，人声才听得清。
 			private const float DuckMusicFactor = 0.25f;
 
@@ -2326,6 +2612,12 @@ namespace ChatBridge
 			private Process? ffmpeg;
 			private string? tempFile;
 			private long generation;
+
+			/// <summary>
+			/// 播报音量（0-100，与 <c>!volume</c> 同一套对数映射）。
+			/// 人声不经过音乐音量链，所以需要自己的一份设定。
+			/// </summary>
+			public float Volume { get; set; } = 100f;
 			// 人声需要 TimePipe 转起来才能出声。没音乐时它可能是暂停的，
 			// 于是播报期间临时放开，最后一个播报结束后再按音乐状态收回去。
 			private int activeCount;
@@ -2410,7 +2702,9 @@ namespace ChatBridge
 
 					var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 					var musicOn = playManager.IsPlaying;
-					source = new TtsSource(proc.StandardOutput.BaseStream, 1.0f, () => done.TrySetResult(true));
+					// 人声增益取自播报音量；0-100 映射与 !volume 完全相同。
+					var voiceGain = AudioValues.HumanVolumeToFactor(Volume);
+					source = new TtsSource(proc.StandardOutput.BaseStream, voiceGain, () => done.TrySetResult(true));
 
 					lock (sync)
 					{
@@ -2428,8 +2722,9 @@ namespace ChatBridge
 						// 无条件压低音乐：人声在播期间音乐都该让位，
 						// 包括“播报开始后才开始放的音乐”。
 						DuckMusic();
-						Log.Info("ChatBridge: 人声并入混音（{0}，人声满幅，时长 {1:0.#}s）",
+						Log.Info("ChatBridge: 人声并入混音（{0}，音量 {1:0.#}，时长 {2:0.#}s）",
 							musicOn ? "与音乐同时播放，音乐压低" : "当前无音乐",
+							Volume,
 							audio.Length / (double)(TtsSampleRate * 2));
 					}
 
@@ -2930,5 +3225,18 @@ namespace ChatBridge
 
 			public RightsBag(params string[] rights) => AdditionalRights = rights;
 		}
+	}
+
+	/// <summary>ChatBridge.settings.json 的磁盘格式。缺失字段保留默认值。</summary>
+	internal sealed class ChatBridgeSettingsFile
+	{
+		public float TtsVolume { get; set; } = 100f;
+
+		/// <summary>
+		/// 用户设过的音乐音量。null 表示从未调过，启动时沿用 bot.toml 的默认值；
+		/// 不写 null 到文件里，保持文件干净。
+		/// </summary>
+		[JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+		public float? MusicVolume { get; set; }
 	}
 }

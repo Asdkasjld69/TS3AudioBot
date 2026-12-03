@@ -1,0 +1,27 @@
+{
+  "timeouts": {
+    "connect_timeout": 30,
+    "execute_timeout": 120,
+    "read_timeout": 120
+  },
+  "servers": {
+    "daily-news": {
+      "command": "/var/lib/ts3ab-codewhale/mcp/venv/bin/mcp_daily_news",
+      "args": [],
+      "env": {
+        "DAILY_NEWS_HIDDEN_FIELDS": "cover"
+      },
+      "enabled": true,
+      "required": false
+    },
+    "heventure-search": {
+      "command": "/var/lib/ts3ab-codewhale/mcp/venv/bin/heventure-search-mcp",
+      "args": [],
+      "env": {
+        "PYTHONPATH": "/var/lib/ts3ab-codewhale/mcp/patched"
+      },
+      "enabled": true,
+      "required": false
+    }
+  }
+}

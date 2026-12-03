@@ -8,6 +8,7 @@
     ts3ab-ctl pause | resume | stop | next | prev
     ts3ab-ctl seek <秒>
     ts3ab-ctl volume 60 | volume +10 | volume -10
+    ts3ab-ctl tts volume 60 | tts volume +10 | tts volume -10
     ts3ab-ctl playlist play <歌单名>
     ts3ab-ctl playlist queue <歌单名>
     ts3ab-ctl send <目标> <内容...>
@@ -22,6 +23,14 @@ say 让 bot 用 DeepSeek 合成语音读出来。音色不传就用默认（stel
 播报走 bot 的语音频道，所以频道里其他人也能听到。
 人声与音乐是混音同时播放，不会暂停或打断音乐；新提问、`say stop`
 只会打断人声，音乐照旧。
+
+volume 调音乐音量，tts volume 调播报音量：两者用同一套 0-100 映射，
+但互不影响（人声不在音乐音量链上），且都会写进插件目录的
+ChatBridge.settings.json，重启 bot 后仍然生效。tts volume 不带数字时
+只报告当前值。
+
+音乐音量也吃 TS3 原生的 !volume：插件每秒采样一次播放器音量，
+发现变化就落盘，所以聊天里直接 !volume 改的值同样会被记住。
 
 send 的目标可以是昵称、#clientId 或 uid:<uid>；带空格的昵称用双引号包起来。
 正文不做任何转义、截断或过滤。用 "-" 从 stdin 读取时，空白与换行原样保留；

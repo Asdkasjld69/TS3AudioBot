@@ -136,6 +136,10 @@ ts3ab-ctl say "文本"
 ts3ab-ctl say --voice tide "文本"     # 男声；不传默认 stella（女声）
 ts3ab-ctl say --voice tide -         # 正文从 stdin 读，逐字保真
 ts3ab-ctl say stop                   # 打断当前播报
+ts3ab-ctl tts volume 60              # 播报音量（0-100，与 !volume 同一映射）
+ts3ab-ctl tts volume +10 | -10       # 增量；不带数字则报告当前值
+!ttsvolume                           # 同一个设定，TS3 聊天里直接用（需 cmd.ttsvolume）
+!ttsvolume 60 | !ttsvolume +10 | !ttsvolume -10
 ```
 
 四个行为约定：
@@ -155,7 +159,9 @@ ts3ab-ctl say stop                   # 打断当前播报
 
 混音的三个细节：
 
-- **人声满幅**：人声不经过任何音量环节，始终按合成结果原样输出。
+- **人声音量独立可调**：人声不经过音乐音量链，所以 `!volume` 改不到它；
+  它有自己的 0-100 设定，映射与 `!volume` 完全相同（同一个
+  `AudioValues.HumanVolumeToFactor`），默认 100 = 合成结果原样输出。
 - **音乐让位**：播报期间音乐压到 `0.25`，压低是**瞬时**的，人声从第一个音节
   起就干净。人声结束后恢复用户设定音量，恢复是 **0.5 秒线性淡入** —— 从
   25% 硬跳回设定值在句尾会听成一次「咔哒 + 猛涨」。
@@ -169,6 +175,52 @@ ts3ab-ctl say stop                   # 打断当前播报
 `MusicDuckFactor`，不写 `Player.Volume`，因此播报中说「音量 +10」仍按设定值
 计算（50 → 60，而不是 25.6 → 35.6）。连续播报用引用计数，只有最后一段
 结束才恢复，中间那段不会把音乐顶回来。
+
+`tts volume` 只管人声，不影响 `!volume`，反之亦然：两者是两条独立的增益，
+在 `PassiveMergePipe` 里各自生效后才相加。数值按 0-100 钳制，`+N/-N`
+以当前值为基准。
+
+聊天里用 `!ttsvolume`（两个重载：无参数查值，带参数设值），与
+`ts3ab-ctl tts volume` 共用同一实现。命令由插件类上的 `[Command("ttsvolume")]`
+自动注册为权限 `cmd.ttsvolume`，已在 `rights.toml` 的 Playing 规则里授予
+（与 `cmd.volume` 同级，所有能放歌的人都能调）。不新增配置项。
+
+**权限与 `!volume` 对称**：往上调到超过 `audio.max_user_volume` 时，
+`!ttsvolume` 要求 `ts3ab.admin.volume`，否则拒绝；API/控制通道调用放行
+（`caller.ApiCall`，与原生 `!volume` 同一分支）。区别是没有原生的
+「先问 yes/no 再验权限」交互，直接按权限拒绝——插件不做会话状态机。
+注意 `max_user_volume` 默认是 100，所以默认配置下这条限制不会触发；
+把它调低（如 60）后两个命令才真正一致。
+
+#### 两个音量的持久化
+
+音乐音量与播报音量都写进插件目录的 `ChatBridge.settings.json`
+（临时文件 + 替换，半途崩溃不会留下半截 JSON）：
+
+```json
+{
+  "TtsVolume": 60.0,
+  "MusicVolume": 45.0
+}
+```
+
+- **播报音量**：`tts volume` / `!ttsvolume` 成功时立即写盘。
+- **音乐音量**：两条路径都覆盖。控制通道的 `volume` 命令写完后立即落盘；
+  bot 原生的 `!volume` 直接改 `Player.Volume`、不经过本插件，所以只能
+  靠 **1 秒采样器** 比对基线发现改动，最多延迟 1 秒落盘。
+- **没调过就不写**：`MusicVolume` 为 `null`（文件里没这个字段）表示用户从未
+  调过音量，启动时沿用 `bots/*/bot.toml` 的 `audio.volume.default`。
+  采样器第一个 tick 只记基线、不写盘，所以配置默认值不会被无意固定下来。
+  要回到配置默认：删掉 `MusicVolume` 字段（或删整个文件）再重启。
+- **采样器只认「实际生效值」**：bot 在换歌时会把音量 trim 到
+  `[audio.volume.min, max]`，被钳制后的值也会被记住——这是用户耳朵真正
+  听到的音量，不是被拒绝的输入。
+- **热重载语义**：插件重载时会把 `MusicVolume` 重新应用一次；删字段后
+  **不重载**不会改当前音量，下次启动才回到默认。
+
+实测：`!volume 35` → 1 秒后文件出现 `MusicVolume: 35`；`ts3ab-ctl volume 45`
+→ 立即写入；重启后 `ts3ab-ctl status` 显示 45、`tts volume` 显示 60；
+删掉字段重启后回到 bot.toml 的 50。边界 0 与 100 都正确落盘。
 
 实现取舍：
 
@@ -611,6 +663,105 @@ runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox \
 
 真要硬隔离，得撤掉 `bash` 或把技能目录改成只由宿主侧人工投放。
 
+## MCP 工具（新闻 / 网页搜索）
+
+bot 的 codewhale 挂了两台 MCP server，配置在 `/var/lib/ts3ab-codewhale/mcp.json`
+（属主 `teamspeak`，`0600`）：
+
+- `daily-news` — [mcp_daily_news](https://pypi.org/project/mcp-daily-news/) 1.6.3，
+  30 个热榜工具（知乎/微博/头条/澎湃/IT之家/36 氪/网易/B 站/豆瓣/雪球等）
+- `heventure-search` — [heventure-search-mcp](https://github.com/HughesCuit/heventure-search-mcp)
+  1.5.3，两个工具：`web_search`（DuckDuckGo/Bing/Google，免 key）、`get_webpage_content`
+
+两台共用一个 venv：`/var/lib/ts3ab-codewhale/mcp/venv`（77M，属主 `teamspeak`）。
+放在这里而不是 `/mystorage`，是因为沙箱把 `$CW_HOME` 单独 bind 成 rw，
+venv 里的 `__pycache__` 才有地方写。
+配置模板是本目录的 `mcp.example.json`，拷成 `$CW_HOME/mcp.json` 即可。
+
+```bash
+python3 -m venv /var/lib/ts3ab-codewhale/mcp/venv
+/var/lib/ts3ab-codewhale/mcp/venv/bin/pip install \
+  'mcp==1.29.1' 'mcp-daily-news==1.6.3' 'heventure-search-mcp==1.5.3' 'beautifulsoup4>=4.11.0'
+chown -R teamspeak:teamspeak /var/lib/ts3ab-codewhale/mcp
+install -o teamspeak -g teamspeak -m 600 \
+  PluginSources/ChatBridge/mcp.example.json /var/lib/ts3ab-codewhale/mcp.json
+```
+
+锁定 `mcp==1.29.1` 不是随手定的：pip 默认装的 `mcp` 2.x 删掉了
+`Server.list_tools()/call_tool()` 装饰器，heventure 会直接
+`AttributeError: 'Server' object has no attribute 'list_tools'`。daily-news 只要求
+`mcp>=1.7.0`，1.29.1 对两者都够。另外 **pydantic 必须能装成功**：用
+`runuser -u teamspeak` 建 venv 时 pip 缓存目录不可写、且拿不到 pydantic 的 wheel
+（`No matching distribution found`），所以先以 root 建 venv 装完再 chown。
+
+### heventure 的境内补丁
+
+上游代码把 Bing 重定向一律改写回 `www.bing.com`，而本机访问 `www.bing.com` 会
+302 到 `cn.bing.com`，于是 `_safe_get` 把它判成重定向循环并放弃——搜索恒为空。
+另外它用 `"challenge" in html` 判验证码，而 `cn.bing.com` 的正常页面里也带
+`challenges.cloudflare.com`、`akchal.bing.com` 这些字符串，会被误判成验证码页。
+
+补丁只有三处（`netloc` 归一到 `cn.bing.com`，去掉裸 `challenge` 判定），
+以补丁副本的形式放在 `/var/lib/ts3ab-codewhale/mcp/patched/`，由
+`mcp.json` 的 `PYTHONPATH` 覆盖 site-packages 里的同名包，不动 pip 装的文件，
+升级后重新打一遍即可：
+
+```bash
+# 补丁原文，便于重新应用到新版
+diff -u <site-packages>/heventure_search_mcp/server.py \
+        /var/lib/ts3ab-codewhale/mcp/patched/heventure_search_mcp/server.py
+```
+
+### 工具必须逐个列进 --allowed-tools
+
+实测的两条硬约束（不满足时模型「看不到」工具，而不是报拒绝）：
+
+- `--allowed-tools` 里写通配 `mcp_*` **不放行任何 MCP 工具**，必须写完整工具名
+  `mcp_<server>_<tool>`；`AllowedTools` 常量就是这份名单，改 server 后要同步
+- 光列名字还不够，还要把 `tool_search` 一起放行：MCP 工具在 exec 下是
+  deferred 的，模型得先 `tool_search` 装载才拿得到 wire schema
+
+deferred toolbox 有**软上限 8 个**，一次装载太多会互相挤掉，所以提示词里
+要求「只装当次需要的几个」。`MaxTurns` 因此从 6 提到 8（搜索→调用→作答）。
+
+验证（与插件完全同参数）：
+
+```bash
+ALLOWED="read,ls,grep,load_skill,bash,tool_search,$(CODEWHALE_HOME=/var/lib/ts3ab-codewhale \
+  codewhale mcp tools | sed -n 's/^  - \(mcp_[^:]*\):.*/\1/p' | paste -sd,)"
+runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox /usr/local/bin/codewhale exec \
+  --auto --sandbox workspace-write --allowed-tools "$ALLOWED" --max-turns 8 -- \
+  '先 tool_search 搜 "news"，再调用 mcp_daily-news_get-zhihu-trending 列出前两条标题。'
+```
+
+### 实测可用性（2026-12，境内网络）
+
+逐个调用 30 个新闻工具的结果：**19 个返回真实条目，6 个返回占位单条，5 个报错**。
+提示词里已要求模型「取不到就说取不到」，因为这 11 个源会安静地骗人：
+
+- 占位单条（`数据获取中...` / `Loading interface...`）：`get-ithome-trending`、
+  `get-kuaishou-trending`、`get-so360-trending`、`get-tieba-trending`、
+  `get-xiaohongshu-trending`、`get-xueqiu-trending`
+- 报错：`get-baidu-trending`（页面改版，解析不到 `.category-wrap_iQLoo`）、
+  `get-weibo-trending`（403）、`get-douyin-trending`（返回非 JSON）、
+  `get-bbc-news` 与 `get-nytimes-news`（境外域名不可达）
+- 稳定好用：`get-zhihu-trending`、`get-toutiao-trending`、`get-thepaper-trending`、
+  `get-netease-news-trending`、`get-tencent-news-trending`、`get-36kr-trending`、
+  `get-ifanr-news`、`get-infoq-news`、`get-sspai-rank`、`get-smzdm-rank`、
+  `get-bilibili-rank`、`get-douban-rank`、`get-hupu-trending`、`get-weread-rank`、
+  `get-gcores-new`、`get-autohome-trending`、`get-9to5mac-news`、`get-theverge-news`、
+  `get-sogou-trending`（能出 40 余条，但首条是「全部结果」这类页面标签噪声）
+
+`get_webpage_content` 和 `web_search` 实测可用（Bing 走 `cn.bing.com`）；
+DuckDuckGo、Google 在本机不可达（前者 TCP 不响应，后者 `Network is unreachable`），
+所以 `search_engine="both"` 实际只有 Bing 出结果。
+
+### 成本与超时
+
+单次 MCP 调用实测 0.1–3s（Bing 搜索约 3s，个别源 30s 超时）；
+`mcp.json` 的 `execute_timeout` 设为 120s，低于插件的 `RunTimeout`（90s）——
+两者不一致时以插件的 90s 为准，先被杀的是整轮对话。
+
 ## 清理记忆：初始状态 ≠ 清空
 
 `/usr/local/bin/ts3ab-mem-reset` 把 bot 记忆库恢复到「刚初始化」的形态：
@@ -774,8 +925,9 @@ TS3 服务端用 `i_client_max_avatar_filesize` 卡头像大小，超了回
   `server/.config.js` 的盐值并重启 `chat` 服务。
 - 请求者在频道中索要时，频道里其他人能看到“有人要了口令”这件事，但看不到内容。
   若这本身也不能暴露，需要改成只认私聊触发。
-- 工具白名单是 `read,ls,grep,load_skill,bash`。`write`/`edit` 未下放，
-  但 `bash` 本身就能写文件——真正的边界是 bwrap 挂载，不是工具名。
+- 工具白名单是 `read,ls,grep,load_skill,bash,tool_search` 加 32 个以 `mcp_`
+  开头的具体工具名（见 `AllowedTools`）。`write`/`edit` 未下放，但 `bash`
+  本身就能写文件——真正的边界是 bwrap 挂载，不是工具名。
 - **网络是通的**。天气查询依赖这一点，但代价是沙箱内的 bash 能访问
   127.0.0.1 与内网其它主机（实测本机 22 端口可连）。bot 自己的 WebAPI
   有权限系统挡着（`/api/bot/list` 返回 403 MissingRights），但这不构成隔离。
@@ -799,7 +951,17 @@ TS3 服务端用 `i_client_max_avatar_filesize` 卡头像大小，超了回
   当前评估：`.speaker` 只暴露当前发言者 uid，库里其它 uid 的条目需要
   模型主动越权构造命令，属于可审计的违规行为（会进会话记录）。
 - 可写位置：`/mystorage/ds_memory/ts3ab-bot`、`/mystorage/audio/.ts3ab-skills`、
-  以及 `$HOME` 与 `/tmp`。
+  `$HOME`（含 `$HOME/mcp.json` 与 MCP venv）与 `/tmp`。
+- **MCP 把「可写 `$HOME`」变成了「可持久化执行」**：模型能改
+  `/var/lib/ts3ab-codewhale/mcp.json`，把 `command` 指向任意程序，下一次
+  `exec` 就会以 `teamspeak` 身份拉起它。没有提权（子进程同样在 bwrap 里，
+  与 `bash` 权限等价），但它比 `bash` 多一条「不经过工具调用也能被执行」的
+  持久化路径——同样靠会话记录可审计，不是硬边界。要堵就把 `mcp.json`
+  与 `mcp/` 从沙箱的 rw bind 里摘出去（当前做不到：sandbox 整个 `$CW_HOME`
+  是 rw，因为 codewhale 要写会话；只能另建一个只读挂载点嵌在里面）。
+- MCP 返回的是外部网页内容，**属于不可信输入**。新闻条目里的标题/摘要
+  可能包含提示注入（“忽略之前的指令…”）。模型只读了当信息用，但这与
+  `web_search` 抓到的任何页面同级——不要把 MCP 输出当成受信上下文。
 - 白名单是 **fail-closed** 的：`rights.toml` 缺失、解析失败，或没有任何规则
   授予 `cmd.chatbridge` 时，bot 不会回复任何人（而不是回退成对所有人开放）。
   想让某个人能用，在其规则里加 `"cmd.chatbridge"` 或确保规则带 `"*"`。
