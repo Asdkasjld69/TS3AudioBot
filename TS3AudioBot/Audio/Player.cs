@@ -21,6 +21,7 @@ namespace TS3AudioBot.Audio
 {
 	public class Player : IDisposable
 	{
+		private static readonly NLog.Logger Log = NLog.LogManager.GetCurrentClassLogger();
 		private const Codec SendCodec = Codec.OpusMusic;
 		private readonly DedicatedTaskScheduler scheduler;
 		private readonly ConfToolsFfmpeg ffmpegConfig;
@@ -60,6 +61,8 @@ namespace TS3AudioBot.Audio
 			VolumePipe = new VolumePipe();
 			MusicVolume = new MusicVolumeProducer();
 			EncoderPipe = new EncoderPipe(SendCodec) { Bitrate = ScaleBitrate(config.Audio.Bitrate) };
+			// Fades are counted in samples, so the wrapper needs the output rate.
+			MusicVolume.SampleRate = EncoderPipe.SampleRate;
 			TimePipe = new PreciseTimedPipe(EncoderPipe, id) { ReadBufferSize = EncoderPipe.PacketSize };
 			MergePipe = new PassiveMergePipe();
 
@@ -237,21 +240,48 @@ namespace TS3AudioBot.Audio
 		/// music under a voice announcement without clobbering the user's setting.</summary>
 		private float duckFactor = 1f;
 
+		/// <summary>How long music takes to swell back after an announcement.</summary>
+		public static readonly TimeSpan MusicUnduckFade = TimeSpan.FromMilliseconds(500);
+
 		/// <summary>
 		/// Temporarily scales music down without changing <see cref="Volume"/>.
 		/// 1 = no ducking. Voice announcements are unaffected because they bypass
 		/// the music wrapper entirely.
+		///
+		/// Ducking down is immediate so the voice is clean from its first syllable;
+		/// coming back up is a 0.5s linear fade, because a hard jump from 25% to the
+		/// user's setting is audible as a click-and-swell right when the sentence ends.
 		/// </summary>
 		public float MusicDuckFactor
 		{
 			get { lock (gainLock) return duckFactor; }
 			set
 			{
+				var clamped = value < 0 ? 0f : (value > 1 ? 1f : value);
+				var fadesUp = false;
+				var beforeGain = 0f;
+				var afterGain = 0f;
 				lock (gainLock)
 				{
-					duckFactor = value < 0 ? 0 : (value > 1 ? 1 : value);
-					ApplyGain();
+					var rising = clamped > duckFactor;
+					var beforeFactor = volumeFactor * duckFactor;
+					duckFactor = clamped;
+					if (rising)
+					{
+						MusicVolume.RampGainTo(volumeFactor * duckFactor, MusicUnduckFade);
+						fadesUp = true;
+						beforeGain = AudioValues.FactorToHumanVolume(beforeFactor);
+						afterGain = AudioValues.FactorToHumanVolume(volumeFactor * duckFactor);
+					}
+					else
+					{
+						ApplyGain();
+					}
 				}
+				// Outside the lock: Read() takes the same lock, and logging can block.
+				if (fadesUp)
+					Log.Info("音乐音量 {0:0.#} -> {1:0.#}，{2:0}ms 线性淡入",
+						beforeGain, afterGain, MusicUnduckFade.TotalMilliseconds);
 			}
 		}
 

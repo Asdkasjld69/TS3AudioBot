@@ -21,12 +21,26 @@ namespace TS3AudioBot.Audio
 	/// mixed into <see cref="PassiveMergePipe"/>. Moving it down to the music source keeps
 	/// the <c>volume</c> command about music only, and lets other producers (TTS) stay
 	/// at full scale.
+	///
+	/// Gain can be set instantly or ramped. Ramping advances per audio sample rather than
+	/// per wall-clock tick: the read loop only pulls data when the output buffer needs it,
+	/// so a timer would drift and a short buffer would end the fade early. Counting samples
+	/// makes a "0.5 second fade" exactly 0.5 seconds of audio, whatever the scheduling does.
 	/// </summary>
 	public sealed class MusicVolumeProducer : IAudioPassiveProducer
 	{
 		private readonly object gainLock = new object();
 		private IAudioPassiveProducer? inner;
+
+		/// <summary>Gain currently being applied to samples.</summary>
 		private float gain = 1f;
+		/// <summary>Gain the ramp (if any) is heading to.</summary>
+		private float target = 1f;
+		/// <summary>Samples left in the active ramp; 0 means no ramp.</summary>
+		private long rampSamplesLeft;
+		/// <summary>Per-sample increment while <see cref="rampSamplesLeft"/> > 0.</summary>
+		private float rampStep;
+		private int sampleRate = 48000;
 
 		/// <summary>The music source this wrapper currently feeds from. May be null.</summary>
 		public IAudioPassiveProducer? Inner
@@ -35,12 +49,60 @@ namespace TS3AudioBot.Audio
 			set => inner = value;
 		}
 
-		/// <summary>Linear gain in [0, 1]; values above 1 are clamped to avoid clipping.</summary>
+		/// <summary>Sample rate used to turn a ramp duration into a sample count.</summary>
+		public int SampleRate
+		{
+			get { lock (gainLock) return sampleRate; }
+			set { lock (gainLock) sampleRate = value > 0 ? value : 48000; }
+		}
+
+		/// <summary>
+		/// Linear gain in [0, 1]; out-of-range values are clamped. Setting this is
+		/// instantaneous and cancels any ramp in progress.
+		/// </summary>
 		public float Gain
 		{
-			get { lock (gainLock) return gain; }
-			set { lock (gainLock) gain = value < 0 ? 0 : (value > 1 ? 1 : value); }
+			get { lock (gainLock) return target; }
+			set
+			{
+				var clamped = Clamp(value);
+				lock (gainLock)
+				{
+					target = clamped;
+					gain = clamped;
+					rampSamplesLeft = 0;
+					rampStep = 0f;
+				}
+			}
 		}
+
+		/// <summary>
+		/// Linearly move the gain to <paramref name="value"/> over <paramref name="duration"/>.
+		/// The move is measured in samples, so the fade always spans that much audio.
+		/// A zero or negative duration degrades to an instant change.
+		/// </summary>
+		public void RampGainTo(float value, TimeSpan duration)
+		{
+			var clamped = Clamp(value);
+			lock (gainLock)
+			{
+				target = clamped;
+
+				var samples = (long)(duration.TotalSeconds * sampleRate);
+				if (samples <= 0 || Math.Abs(clamped - gain) < 1e-4f)
+				{
+					gain = clamped;
+					rampSamplesLeft = 0;
+					rampStep = 0f;
+					return;
+				}
+
+				rampSamplesLeft = samples;
+				rampStep = (clamped - gain) / samples;
+			}
+		}
+
+		private static float Clamp(float value) => value < 0f ? 0f : (value > 1f ? 1f : value);
 
 		public int Read(byte[] buffer, int offset, int length, out Meta? meta)
 		{
@@ -53,28 +115,58 @@ namespace TS3AudioBot.Audio
 			if (read <= 0)
 				return read;
 
-			float volume;
-			lock (gainLock)
-				volume = gain;
+			// Cast<short> needs whole samples; a stray odd byte simply stays untouched.
+			var usable = read & ~1;
+			if (usable <= 0)
+				return read;
 
-			if (volume != 1f)
-			{
-				if (volume == 0f)
-				{
-					Array.Clear(buffer, offset, read);
-				}
-				else
-				{
-					// Same arithmetic as VolumePipe: the only non-trivial case is
-					// volume < 1, and that cannot clip.
-					var samples = MemoryMarshal.Cast<byte, short>(buffer.AsSpan(offset, read));
-					for (var i = 0; i < samples.Length; i++)
-						samples[i] = (short)(samples[i] * volume);
-				}
-			}
+			lock (gainLock)
+				ApplyGain(buffer, offset, usable);
 
 			return read;
 		}
+
+		/// <summary>Must be called with <see cref="gainLock"/> held.</summary>
+		private void ApplyGain(byte[] buffer, int offset, int count)
+		{
+			var samples = MemoryMarshal.Cast<byte, short>(buffer.AsSpan(offset, count));
+			var i = 0;
+
+			// Fade region: advance one step per sample.
+			while (i < samples.Length && rampSamplesLeft > 0)
+			{
+				samples[i] = Scale(samples[i], gain);
+				gain += rampStep;
+				rampSamplesLeft--;
+				i++;
+				if (rampSamplesLeft == 0)
+				{
+					// Land exactly on the target; accumulated float error would
+					// otherwise leave the gain a hair off (audible as a tiny click
+					// on the next announcement's duck).
+					gain = target;
+					rampStep = 0f;
+				}
+			}
+
+			// Steady region: the whole remainder shares one gain.
+			if (i >= samples.Length)
+				return;
+
+			var steady = gain;
+			if (steady == 1f)
+				return;
+			if (steady == 0f)
+			{
+				samples.Slice(i).Fill(0);
+				return;
+			}
+			for (; i < samples.Length; i++)
+				samples[i] = Scale(samples[i], steady);
+		}
+
+		/// <summary>Gain is in [0,1], so the product can never clip.</summary>
+		private static short Scale(short sample, float gain) => (short)(sample * gain);
 
 		public void Dispose()
 		{
