@@ -37,8 +37,12 @@ namespace TS3AudioBot.Audio
 		/// <summary>The scheduler all playback events run on. Use it to serialize access to this instance.</summary>
 		public DedicatedTaskScheduler Scheduler => scheduler;
 		public StallCheckPipe StallCheckPipe { get; }
+		/// <summary>Kept for API compatibility; no longer part of the output chain.
+		/// Volume is applied per music source by <see cref="MusicVolumeProducer"/>.</summary>
 		public VolumePipe VolumePipe { get; }
 		public FfmpegProducer FfmpegProducer { get; }
+		/// <summary>Wraps the current music source so volume applies to music only.</summary>
+		public MusicVolumeProducer MusicVolume { get; }
 		public PreciseTimedPipe TimePipe { get; }
 		public PassiveMergePipe MergePipe { get; }
 		public EncoderPipe EncoderPipe { get; }
@@ -54,14 +58,20 @@ namespace TS3AudioBot.Audio
 			FfmpegProducer = new FfmpegProducer(ffmpegConfig, audioConfig, scheduler, id);
 			StallCheckPipe = new StallCheckPipe();
 			VolumePipe = new VolumePipe();
-			Volume = config.Audio.Volume.Default;
+			MusicVolume = new MusicVolumeProducer();
 			EncoderPipe = new EncoderPipe(SendCodec) { Bitrate = ScaleBitrate(config.Audio.Bitrate) };
 			TimePipe = new PreciseTimedPipe(EncoderPipe, id) { ReadBufferSize = EncoderPipe.PacketSize };
 			MergePipe = new PassiveMergePipe();
 
 			config.Audio.Bitrate.Changed += (s, e) => EncoderPipe.Bitrate = ScaleBitrate(e.NewValue);
 
-			MergePipe.Into(TimePipe).Chain<CheckActivePipe>().Chain(StallCheckPipe).Chain(VolumePipe).Chain(EncoderPipe);
+			// The music wrapper is a permanent member of the mix so its gain can be
+			// changed without touching the merge list. VolumePipe is deliberately not
+			// in this chain anymore: it would scale mixed-in voice as well.
+			MergePipe.Add(MusicVolume);
+			MergePipe.Into(TimePipe).Chain<CheckActivePipe>().Chain(StallCheckPipe).Chain(EncoderPipe);
+
+			Volume = config.Audio.Volume.Default;
 		}
 
 		public void SetTarget(IAudioPassiveConsumer target)
@@ -100,8 +110,9 @@ namespace TS3AudioBot.Audio
 				// Set events
 				source.OnSongEnd += TriggerSongEnd;
 				source.OnSongUpdated += TriggerSongUpdated;
-				// Update pipes
-				MergePipe.Add(source);
+				// Route the source through the volume wrapper instead of adding it
+				// to the mix directly, so volume only ever affects music.
+				MusicVolume.Inner = source;
 				CurrentPlayerSource = source;
 			}
 			// Start Ticker
@@ -163,15 +174,22 @@ namespace TS3AudioBot.Audio
 				return;
 			source.OnSongEnd -= TriggerSongEnd;
 			source.OnSongUpdated -= TriggerSongUpdated;
-			MergePipe.Remove(source);
+			if (ReferenceEquals(MusicVolume.Inner, source))
+				MusicVolume.Inner = null;
 			source.Dispose();
 		}
 
 		public void Stop()
 		{
 			DiscardStandby();
+			// Detach first: the merge list no longer holds music sources directly,
+			// so leaving the inner source set would keep feeding a disposed producer.
+			MusicVolume.Inner = null;
 			CurrentPlayerSource?.Dispose();
-			if (MergePipe.Count <= 1)
+			// CountLive 1 means nothing but the fixed music wrapper is left (no voice either).
+			// The live count matters here: MergePipe.Count lags one read cycle behind Add,
+			// so a voice announced moments ago would be paused by mistake.
+			if (MergePipe.CountLive <= 1)
 				TimePipe.Paused = true;
 		}
 
@@ -188,11 +206,57 @@ namespace TS3AudioBot.Audio
 
 		public Task Seek(TimeSpan position) => CurrentPlayerSource?.Seek(position) ?? Task.CompletedTask;
 
+		/// <summary>
+		/// Music volume in human units (0-100). Does not affect voice announcements.
+		/// This is the user's setting: temporary ducking is reported separately by
+		/// <see cref="EffectiveVolumeFactor"/> and never leaks into this value, so a
+		/// relative "volume +10" issued during an announcement still works on the setting.
+		/// </summary>
 		public float Volume
 		{
-			get => AudioValues.FactorToHumanVolume(VolumePipe.Volume);
-			set => VolumePipe.Volume = AudioValues.HumanVolumeToFactor(value);
+			get { lock (gainLock) return AudioValues.FactorToHumanVolume(volumeFactor); }
+			set
+			{
+				lock (gainLock)
+				{
+					volumeFactor = AudioValues.HumanVolumeToFactor(value);
+					ApplyGain();
+				}
+			}
 		}
+
+		/// <summary>The gain music is actually played at, including any ducking.</summary>
+		public float EffectiveVolumeFactor
+		{
+			get { lock (gainLock) return volumeFactor * duckFactor; }
+		}
+
+		private readonly object gainLock = new object();
+		private float volumeFactor = 1f;
+		/// <summary>Extra factor applied on top of <see cref="Volume"/>, used to duck
+		/// music under a voice announcement without clobbering the user's setting.</summary>
+		private float duckFactor = 1f;
+
+		/// <summary>
+		/// Temporarily scales music down without changing <see cref="Volume"/>.
+		/// 1 = no ducking. Voice announcements are unaffected because they bypass
+		/// the music wrapper entirely.
+		/// </summary>
+		public float MusicDuckFactor
+		{
+			get { lock (gainLock) return duckFactor; }
+			set
+			{
+				lock (gainLock)
+				{
+					duckFactor = value < 0 ? 0 : (value > 1 ? 1 : value);
+					ApplyGain();
+				}
+			}
+		}
+
+		/// <summary>Must be called with <see cref="gainLock"/> held.</summary>
+		private void ApplyGain() => MusicVolume.Gain = volumeFactor * duckFactor;
 
 		public bool Paused
 		{

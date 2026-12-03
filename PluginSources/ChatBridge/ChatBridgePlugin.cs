@@ -33,6 +33,8 @@ using TS3AudioBot.Playlists;
 using TS3AudioBot.ResourceFactories;
 using TS3AudioBot.Rights;
 using TSLib;
+using TSLib.Audio;
+using TSLib.Helper;
 using TSLib.Messages;
 using TSLib.Scheduler;
 
@@ -60,6 +62,17 @@ namespace ChatBridge
 		private const int MaxConcurrent = 1;
 		private const int MaxPromptChars = 800;
 		private const int BusyNoticeLimit = 3;
+
+		// ── 语音播报（DeepSeek TTS）──
+		// 整段合成：JSON 进，24kHz/16bit/单声道 PCM 出（format=pcm 无容器头，便于直接喂 ffmpeg）。
+		// 播报复用 bot 自己的发送目标，因此与音乐同一条出口：能被打断，也受 !subscribe 影响。
+		private const string TtsEndpoint = "https://api.deepseek.com/v1/tools/tts";
+		private const string TtsDefaultVoice = "stella";
+		private const int TtsSampleRate = 24000;
+		// 播报文本上限：正常回答 ≤200 字，这里留足余量但挡住整篇长文。
+		private const int TtsMaxChars = 1000;
+		private static readonly TimeSpan TtsSynthesizeTimeout = TimeSpan.FromSeconds(45);
+		private static readonly string TtsSecretsFile = Path.Combine(HomeDir, "secrets", "secrets.json");
 
 		// 会话策略：私聊按 uid 一条长期会话（空闲 24 小时失效），
 		// 公共聊天（频道/服务器）全员共用一条，每 6 小时滚动换新。
@@ -145,7 +158,11 @@ namespace ChatBridge
 			"不要粘贴整段文件内容、大段代码或命令输出原文。" +
 			"控制 bot 用 ts3ab-ctl：播放用 play/queue/pause/stop 等；" +
 			"需要给指定用户发私信时用 ts3ab-ctl send <目标> <内容>，" +
-			"目标是昵称、#clientId 或 uid:；正文要逐字保留就用 send <目标> - 从 stdin 传入。";
+			"目标是昵称、#clientId 或 uid:；正文要逐字保留就用 send <目标> - 从 stdin 传入。" +
+			"用户明确要求「念出来 / 语音播报 / 读一遍 / 用语音说」时才用 ts3ab-ctl say 播报，不要每条回复都念；" +
+			"音色默认 stella（女声），用户要男声或低沉一些就用 say --voice tide；" +
+			"播报内容不超过 300 字；用户说停下/别念了就用 ts3ab-ctl say stop 打断。" +
+			"语音从 bot 的频道语音通道播出，私聊里的播报频道内其他人也能听到，需要保密时先提醒用户。";
 
 		// 私聊：一个 uid 一条会话，可以回答得完整一些。
 		// 记忆分区由 ts3ab-mem 按 .speaker 自动注入，模型不需要管分区名。
@@ -268,6 +285,8 @@ namespace ChatBridge
 		private readonly ResolveContext resolver;
 		// 播放控制：直接调 bot 自己的管理器，与 !play / !pause 走同一套逻辑。
 		private readonly Player player;
+		// 语音播报：合成后走与音乐相同的编码/发送链路，播报时暂停音乐，结束后恢复。
+		private readonly TtsSpeaker tts;
 		private readonly RightsBag rightsBag;
 		private readonly SemaphoreSlim gate = new SemaphoreSlim(MaxConcurrent, MaxConcurrent);
 		// 精炼串行执行：不同会话同时到期时排队，避免并发打满模型与记忆库。
@@ -304,6 +323,7 @@ namespace ChatBridge
 		public ChatBridgePlugin(Ts3Client ts3, ConfBot config, RightsManager rights,
 			CommandManager commands, DedicatedTaskScheduler scheduler,
 			Bot bot, PlayManager playManager, Player player,
+			IVoiceTarget target, ConfRoot confRoot,
 			PlaylistManager playlistManager, ResolveContext resolver)
 		{
 			this.ts3 = ts3 ?? throw new ArgumentNullException(nameof(ts3));
@@ -316,6 +336,8 @@ namespace ChatBridge
 			this.player = player ?? throw new ArgumentNullException(nameof(player));
 			this.playlistManager = playlistManager ?? throw new ArgumentNullException(nameof(playlistManager));
 			this.resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
+			var ffmpegPath = confRoot?.Tools.Ffmpeg.Path.Value;
+			tts = new TtsSpeaker(player, playManager, target ?? throw new ArgumentNullException(nameof(target)), ffmpegPath);
 			rightsBag = new RightsBag(TriggerRight, PasswordRight, PlaylistRight, SendRight);
 		}
 
@@ -393,6 +415,9 @@ namespace ChatBridge
 
 				if (prompt.Length == 0)
 					return;
+
+				// 新提问视作打断：正在播报的语音先停掉，不然它会和回答抢着说。
+				tts.Stop();
 
 				var who = message.InvokerUid?.Value ?? message.InvokerId.ToString();
 				var now = DateTime.UtcNow;
@@ -1326,7 +1351,8 @@ namespace ChatBridge
 				return "status | play <link> | queue <link> | pause | resume | stop\n"
 					+ "next | prev | seek <秒> | volume [0-100|+N|-N]\n"
 					+ "playlist play <名字> | playlist queue <名字>\n"
-					+ "send <目标> <内容>（目标可为昵称、#clientId 或 uid:...）";
+					+ "send <目标> <内容>（目标可为昵称、#clientId 或 uid:...）\n"
+					+ "say [--voice stella|tide] <文本> | say stop（语音播报 / 打断）";
 
 			case "status":
 				return DescribeStatus();
@@ -1377,6 +1403,9 @@ namespace ChatBridge
 
 			case "send":
 				return await ControlSend(arg).ConfigureAwait(false);
+
+			case "say":
+				return await ControlSay(arg).ConfigureAwait(false);
 
 			default:
 				throw new InvalidOperationException("未知命令：" + cmd + "（用 help 看列表）");
@@ -1463,6 +1492,62 @@ namespace ChatBridge
 				throw new InvalidOperationException("私信发送失败，对方可能不允许接收私信");
 
 			return "已发给 " + targetName + "（" + content.Length + " 字）。";
+		}
+
+		/// <summary>
+		/// 语音播报。音色不传就用默认（stella）；用户要男声就用 --voice tide。
+		/// say stop 立即打断当前播报。文本正文可以来自 stdin（ctl 的 "-"）。
+		/// </summary>
+		private Task<string> ControlSay(string arg)
+		{
+			var rest = (arg ?? string.Empty).Trim();
+			if (rest.Length == 0)
+				throw new InvalidOperationException("用法：say [--voice stella|tide] <文本>（say stop 打断）");
+
+			if (rest == "stop" || rest == "--stop" || rest == "-s")
+			{
+				tts.Stop();
+				return Task.FromResult("已停止播报。");
+			}
+
+			string? voice = null;
+			if (rest.StartsWith("--voice=", StringComparison.Ordinal))
+			{
+				voice = rest.Substring("--voice=".Length);
+				rest = string.Empty;
+			}
+			else if (rest.StartsWith("--voice", StringComparison.Ordinal)
+				&& (rest.Length == "--voice".Length || char.IsWhiteSpace(rest["--voice".Length])))
+			{
+				var tail = rest.Substring("--voice".Length).TrimStart();
+				var split = tail.IndexOfAny(new[] { ' ', '\t', '\n', '\r' });
+				if (split < 0)
+				{
+					voice = tail;
+					rest = string.Empty;
+				}
+				else
+				{
+					voice = tail.Substring(0, split);
+					rest = tail.Substring(split + 1).TrimStart();
+				}
+			}
+
+			if (rest.Length == 0)
+				throw new InvalidOperationException("say 缺少要播报的文本。");
+
+			// 同步部分（音色/文本/发送状态）的校验在 Speak 里先完成，出错会直接回给调用者。
+			// 合成与播放放到后台：一条语音可能长达数分钟，控制通道单次调用等不起。
+			// 想中止就再发一次 say stop，或由下一条 @ 消息自动打断。
+			var task = tts.Speak(rest, voice);
+			_ = task.ContinueWith(t =>
+			{
+				if (t.IsFaulted)
+					Log.Warn(t.Exception?.GetBaseException(), "ChatBridge: 语音播报失败");
+				else
+					Log.Info("ChatBridge: {0}", t.Result);
+			}, TaskScheduler.Default);
+			return Task.FromResult("开始播报。");
 		}
 
 		private async Task<string> PlaylistControl(string arg)
@@ -2198,11 +2283,640 @@ namespace ChatBridge
 			// 属于 best-effort，不影响主流程。
 			FlushPendingTurns();
 			StopControlChannel();
+			try { tts.Dispose(); }
+			catch (Exception ex) { Log.Debug(ex, "ChatBridge: 释放 TTS 失败"); }
 			ts3.OnMessageReceived -= OnMessageReceived;
 			try { commands.UnregisterCollection(rightsBag); }
 			catch (Exception ex) { Log.Debug(ex, "ChatBridge: 注销 right 失败"); }
 			gate.Dispose();
 			Log.Info("ChatBridge 已停用");
+		}
+
+		/// <summary>
+		/// DeepSeek TTS 播报器：整段合成 → ffmpeg 转 48kHz 立体声 → 作为一条额外音源
+		/// 并入 Player 的 MergePipe，与音乐逐样本混音。
+		///
+		/// 关键取舍是“混音”而不是“暂停音乐”：人声不再抢占 Player 的时间管线，
+		/// 所以音乐的时间轴继续走、拉流不中断、加载与解码都不被人声阻塞；
+		/// 反过来，人声源是非阻塞的（读不到数据就返回 0），也不会把音乐读卡住。
+		/// </summary>
+		private sealed class TtsSpeaker : IDisposable
+		{
+			private static readonly Logger Log = PluginExtensions.GetLogger();
+			private static readonly HttpClient TtsHttp = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+			private static readonly Regex CodeBlock = new Regex("```[\\s\\S]*?```", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+			private static readonly Regex MarkdownLink = new Regex(@"\[(.*?)\]\((.*?)\)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+			private static readonly Regex MarkdownMarks = new Regex(@"[`*_#>|]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+			private static readonly Regex LineBreaks = new Regex(@"\s*\n+\s*", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+			// 人声始终满幅：音量只作用于音乐源（Player.MusicVolume），
+			// 人声作为独立音源并入 MergePipe，不在音量链上。
+			// 播报时把音乐压低一点，人声才听得清。
+			private const float DuckMusicFactor = 0.25f;
+
+			private readonly Player player;
+			// Player.Stop() 不会清 CurrentPlayerSource，判断“音乐在不在播”得看 PlayManager。
+			private readonly PlayManager playManager;
+			private readonly IAudioPassiveConsumer sink;
+			private readonly string ffmpegPath;
+			private readonly SemaphoreSlim speakGate = new SemaphoreSlim(1, 1);
+
+			private readonly object sync = new object();
+			private CancellationTokenSource? activeCts;
+			private Process? ffmpeg;
+			private string? tempFile;
+			private long generation;
+			// 人声需要 TimePipe 转起来才能出声。没音乐时它可能是暂停的，
+			// 于是播报期间临时放开，最后一个播报结束后再按音乐状态收回去。
+			private int activeCount;
+			// 与 activeCount 分开：ducking 的恢复时机只看“还有没有人在说话”。
+			private int duckRefs;
+
+			public TtsSpeaker(Player player, PlayManager playManager, IVoiceTarget target, string? ffmpegPath)
+			{
+				this.player = player;
+				this.playManager = playManager;
+				sink = target as IAudioPassiveConsumer
+					?? throw new InvalidOperationException("语音目标不能接收直接写入，无法播报。");
+				this.ffmpegPath = string.IsNullOrWhiteSpace(ffmpegPath) ? "ffmpeg" : ffmpegPath;
+			}
+
+			public bool Busy { get { lock (sync) return activeCts != null; } }
+
+			/// <summary>立即停掉当前播报，可在任意线程调用。音乐不受影响。</summary>
+			public void Stop()
+			{
+				CancellationTokenSource? victim;
+				lock (sync)
+				{
+					victim = activeCts;
+					activeCts = null;
+				}
+
+				Interlocked.Increment(ref generation);
+				try { victim?.Cancel(); } catch { }
+				try { KillFfmpeg(); } catch { }
+			}
+
+			public Task<string> Speak(string text, string? voiceArg)
+			{
+				var voice = NormalizeVoice(voiceArg, out var fellBack);
+				var body = NormalizeText(text);
+				if (body.Length == 0)
+					throw new InvalidOperationException("没有可朗读的文本。");
+				if (body.Length > TtsMaxChars)
+					body = body.Substring(0, TtsMaxChars);
+				if (!sink.Active)
+					throw new InvalidOperationException("bot 当前不发送语音（可能处于旁听或未订阅状态），无法播报。");
+
+				var note = fellBack ? "；音色「" + voiceArg!.Trim() + "」未知，已用默认" : string.Empty;
+				return SpeakCore(body, voice, note);
+			}
+
+			private async Task<string> SpeakCore(string text, string voice, string note)
+			{
+				Stop();
+				var baseline = Interlocked.Read(ref generation);
+				await speakGate.WaitAsync().ConfigureAwait(false);
+				if (Interlocked.Read(ref generation) != baseline)
+				{
+					speakGate.Release();
+					return "已打断。";
+				}
+
+				var cancel = new CancellationTokenSource();
+				lock (sync) activeCts = cancel;
+				Interlocked.Increment(ref generation);
+
+				TtsSource? source = null;
+				try
+				{
+					byte[] audio;
+					bool isWav;
+					using (var synth = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token))
+					{
+						synth.CancelAfter(TtsSynthesizeTimeout);
+						(audio, isWav) = await Synthesize(text, voice, synth.Token).ConfigureAwait(false);
+					}
+					cancel.Token.ThrowIfCancellationRequested();
+
+					var path = Path.Combine(Path.GetTempPath(),
+						"ts3ab-tts-" + Guid.NewGuid().ToString("N") + (isWav ? ".wav" : ".pcm"));
+					await File.WriteAllBytesAsync(path, audio, cancel.Token).ConfigureAwait(false);
+					tempFile = path;
+
+					var proc = StartFfmpeg(path, isWav);
+					lock (sync) ffmpeg = proc;
+
+					var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+					var musicOn = playManager.IsPlaying;
+					source = new TtsSource(proc.StandardOutput.BaseStream, 1.0f, () => done.TrySetResult(true));
+
+					lock (sync)
+					{
+						if (activeCts != cancel || cancel.IsCancellationRequested)
+							return "已打断。";
+
+						// 合成要花一两秒，用户可能刚按了 pause。这时挂上去只会
+						// 静默播完（闸门关着），所以宁可明确拒绝。
+						if (playManager.IsPlaying && player.Paused)
+							return "音乐当前是暂停状态，先继续播放再播报。";
+						// 并进混音管线：与音乐共用同一个时间轴与编码器，
+						// 音乐继续按自己的节奏拉流，不会因为人声而停。
+						player.MergePipe.Add(source);
+						ActivateTimePipe();
+						// 无条件压低音乐：人声在播期间音乐都该让位，
+						// 包括“播报开始后才开始放的音乐”。
+						DuckMusic();
+						Log.Info("ChatBridge: 人声并入混音（{0}，人声满幅，时长 {1:0.#}s）",
+							musicOn ? "与音乐同时播放，音乐压低" : "当前无音乐",
+							audio.Length / (double)(TtsSampleRate * 2));
+					}
+
+					var audioSeconds = audio.Length / (double)(TtsSampleRate * 2);
+					// 超时 Task 故意不挂取消令牌：否则 Stop() 一取消，它也会变成“已完成”。
+					var deadline = Task.Delay(TimeSpan.FromSeconds(audioSeconds + 30));
+					using (cancel.Token.Register(() => done.TrySetCanceled()))
+					{
+						while (true)
+						{
+							var tick = await Task.WhenAny(done.Task, deadline, Task.Delay(250)).ConfigureAwait(false);
+							if (cancel.IsCancellationRequested)
+								return "已打断。";
+							if (tick == done.Task)
+							{
+								await done.Task.ConfigureAwait(false);
+								break;
+							}
+							if (tick == deadline)
+								return "播报超时，已停止。";
+
+							// 音乐 stop 会把 TimePipe 暂停，可能连人声一起按停。
+							// 只有“音乐已经没了”才纠正。
+							if (player.Paused && !playManager.IsPlaying)
+								player.Paused = false;
+							// 音乐还在播却被暂停 = 用户按了 pause。闸门关了人声也出不来，
+							// 与其静默播完，不如明确中止。
+							else if (player.Paused && playManager.IsPlaying)
+								return "音乐已被暂停，播报已中止。";
+						}
+					}
+
+					try
+					{
+						if (proc.HasExited && proc.ExitCode != 0)
+							return "ffmpeg 转码失败（退出码 " + proc.ExitCode + "）。";
+					}
+					catch (Exception)
+					{
+						// 进程对象已被打断路径回收。
+					}
+
+					if (source != null)
+						Log.Info("ChatBridge: 人声发送统计 已消费 {0} / ffmpeg 产出 {1} 字节（{2:0.0}%）",
+							source.Consumed, source.Produced,
+							source.Produced == 0 ? 0 : source.Consumed * 100.0 / source.Produced);
+
+					return "已播报（" + voice + "，" + audioSeconds.ToString("0.#") + " 秒" + note + "）。";
+				}
+				catch (OperationCanceledException)
+				{
+					return "已打断。";
+				}
+				finally
+				{
+					lock (sync)
+					{
+						if (activeCts == cancel)
+							activeCts = null;
+					}
+
+					if (source != null)
+					{
+						// 先摘出混音管线再关流：MergePipe 在下一轮 Read 时才会刷新快照，
+						// 这期间旧快照仍可能读它，所以关闭必须是“返回 0”而不是抛异常。
+						try { player.MergePipe.Remove(source); } catch { }
+						source.Dispose();
+					}
+					UnduckMusic();
+					DeactivateTimePipe();
+
+					Process? proc;
+					lock (sync)
+					{
+						proc = ffmpeg;
+						ffmpeg = null;
+					}
+					if (proc != null)
+					{
+						try { if (!proc.HasExited) proc.Kill(); } catch { }
+						try { proc.Dispose(); } catch { }
+					}
+
+					var path = tempFile;
+					tempFile = null;
+					if (path != null)
+					{
+						try { File.Delete(path); } catch { }
+					}
+
+					cancel.Dispose();
+					speakGate.Release();
+				}
+			}
+
+			/// <summary>
+			/// 人声要出声，TimePipe 必须处于运行态。没有音乐时它往往是暂停的
+			/// （停止后自然回到暂停），这里临时放开。
+			///
+			/// 但如果音乐正在播放却被暂停，那是用户自己按的 pause，不能替他恢复 ——
+			/// 之前没有区分这两种“暂停”，合成期间用户按下 pause 会被无声撤销。
+			/// </summary>
+			private void ActivateTimePipe()
+			{
+				lock (sync) activeCount++;
+				if (player.Paused && !playManager.IsPlaying)
+					player.Paused = false;
+			}
+
+			private void DeactivateTimePipe()
+			{
+				var last = false;
+				lock (sync)
+				{
+					if (activeCount == 0)
+						return;
+					activeCount--;
+					last = activeCount == 0;
+				}
+				// 人声都收完了，后面也没有音乐接着放，就把管线收回暂停态，
+				// 免得空转。音乐还在播时一律不动它。
+				if (last && !playManager.IsPlaying)
+					player.Paused = true;
+			}
+
+			/// <summary>
+			/// 压低音乐音量（不改用户的 volume 设定）。引用计数：连续播报时
+			/// 只有最后一段结束才恢复，避免中间那段把音乐顶回来。
+			/// </summary>
+			private void DuckMusic()
+			{
+				var first = false;
+				lock (sync)
+				{
+					first = duckRefs == 0;
+					duckRefs++;
+				}
+				if (first)
+					player.MusicDuckFactor = DuckMusicFactor;
+			}
+
+			private void UnduckMusic()
+			{
+				var last = false;
+				lock (sync)
+				{
+					if (duckRefs == 0)
+						return;
+					duckRefs--;
+					last = duckRefs == 0;
+				}
+				if (last)
+					player.MusicDuckFactor = 1f;
+			}
+
+			private void KillFfmpeg()
+			{
+				Process? proc;
+				lock (sync)
+				{
+					proc = ffmpeg;
+					ffmpeg = null;
+				}
+				if (proc == null)
+					return;
+				try { if (!proc.HasExited) proc.Kill(); } catch { }
+				try { proc.Dispose(); } catch { }
+			}
+
+			private Process StartFfmpeg(string inputPath, bool isWav)
+			{
+				var psi = new ProcessStartInfo
+				{
+					FileName = ffmpegPath,
+					RedirectStandardOutput = true,
+					RedirectStandardError = true,
+					UseShellExecute = false,
+					CreateNoWindow = true,
+				};
+
+				// TTS 的 pcm 是 24kHz/16bit/单声道裸流，没有容器头；
+				// 若服务返回的是 wav（自带文件头），则让 ffmpeg 自己探测。
+				if (!isWav)
+				{
+					psi.ArgumentList.Add("-f");
+					psi.ArgumentList.Add("s16le");
+					psi.ArgumentList.Add("-ar");
+					psi.ArgumentList.Add(TtsSampleRate.ToString(CultureInfo.InvariantCulture));
+					psi.ArgumentList.Add("-ac");
+					psi.ArgumentList.Add("1");
+				}
+				psi.ArgumentList.Add("-i");
+				psi.ArgumentList.Add(inputPath);
+				foreach (var arg in new[] { "-ac", "2", "-ar", "48000", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1" })
+					psi.ArgumentList.Add(arg);
+
+				var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+				proc.ErrorDataReceived += (s, e) =>
+				{
+					if (!string.IsNullOrEmpty(e.Data))
+						Log.Debug("ChatBridge TTS ffmpeg: {0}", e.Data);
+				};
+				if (!proc.Start())
+					throw new InvalidOperationException("无法启动 ffmpeg。");
+				proc.BeginErrorReadLine();
+				return proc;
+			}
+
+			private static async Task<(byte[] Bytes, bool IsWav)> Synthesize(string text, string voice, CancellationToken ct)
+			{
+				var key = ReadApiKey();
+				var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
+				{
+					["text"] = text,
+					["voice_id"] = voice,
+					["format"] = "pcm",
+					["filter_markdown"] = true,
+				});
+
+				using var request = new HttpRequestMessage(HttpMethod.Post, TtsEndpoint);
+				request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + key);
+				request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+				using var response = await TtsHttp
+					.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+
+				if (!response.IsSuccessStatusCode)
+				{
+					string detail;
+					try { detail = await response.Content.ReadAsStringAsync().ConfigureAwait(false); }
+					catch { detail = string.Empty; }
+					throw new InvalidOperationException(
+						"TTS 合成失败（HTTP " + (int)response.StatusCode + "）：" + Truncate(detail, 200));
+				}
+
+				var mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
+				var bytes = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+				var expectedLength = response.Content.Headers.ContentLength;
+				if (bytes.Length == 0)
+					throw new InvalidOperationException("TTS 没有返回音频。");
+				if (expectedLength.HasValue && expectedLength.Value != bytes.Length)
+					throw new InvalidOperationException(
+						"TTS 音频被中途截断（" + bytes.Length + "/" + expectedLength.Value + " 字节）。");
+
+				var isWav = mediaType.IndexOf("wav", StringComparison.OrdinalIgnoreCase) >= 0
+					|| (bytes.Length > 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F');
+				return (bytes, isWav);
+			}
+
+			private static string ReadApiKey()
+			{
+				var env = Environment.GetEnvironmentVariable("DEEPSEEK_API_KEY");
+				if (!string.IsNullOrWhiteSpace(env))
+					return env.Trim();
+
+				try
+				{
+					if (File.Exists(TtsSecretsFile))
+					{
+						var secrets = JsonConvert.DeserializeObject<TtsSecrets>(File.ReadAllText(TtsSecretsFile));
+						if (secrets?.Entries != null
+							&& secrets.Entries.TryGetValue("deepseek", out var stored)
+							&& !string.IsNullOrWhiteSpace(stored))
+							return stored.Trim();
+					}
+				}
+				catch (Exception ex)
+				{
+					Log.Warn(ex, "ChatBridge: 读取 TTS 凭据失败（{0}）", TtsSecretsFile);
+				}
+
+				throw new InvalidOperationException(
+					"找不到 DeepSeek API key（设置 DEEPSEEK_API_KEY，或写入 " + TtsSecretsFile + "）。");
+			}
+
+			/// <summary>
+			/// 音色名解析。未知音色不报错，降级成默认音色：播报是辅助功能，
+			/// 用户随手写的名字（比如“低沉一点”“女”）不应该让整条播报失败。
+			/// 降级事实写进返回文案，免得用户以为选中的是别的音色。
+			/// </summary>
+			private static string NormalizeVoice(string? voice, out bool fellBack)
+			{
+				fellBack = false;
+				if (string.IsNullOrWhiteSpace(voice))
+					return TtsDefaultVoice;
+
+				switch (voice.Trim().ToLowerInvariant())
+				{
+				case "stella":
+				case "female":
+				case "女":
+				case "女声":
+					return "stella";
+				case "tide":
+				case "male":
+				case "男":
+				case "男声":
+					return "tide";
+				default:
+					fellBack = true;
+					Log.Info("ChatBridge: 未知音色「{0}」，降级为默认 {1}", voice, TtsDefaultVoice);
+					return TtsDefaultVoice;
+				}
+			}
+
+			/// <summary>去掉代码块与 Markdown 记号，把换行压成句号，避免念出一堆符号。</summary>
+			private static string NormalizeText(string? text)
+			{
+				if (string.IsNullOrWhiteSpace(text))
+					return string.Empty;
+				text = CodeBlock.Replace(text, " 代码略 ");
+				text = MarkdownLink.Replace(text, "$1");
+				text = MarkdownMarks.Replace(text, string.Empty);
+				text = LineBreaks.Replace(text, "。");
+				return text.Trim();
+			}
+
+			public void Dispose()
+			{
+				try { Stop(); } catch { }
+				speakGate.Dispose();
+			}
+
+			private sealed class TtsSecrets
+			{
+				[JsonProperty("entries")] public Dictionary<string, string>? Entries { get; set; }
+			}
+
+			/// <summary>
+			/// 把 ffmpeg 的 stdout 变成一条非阻塞音源。
+			///
+			/// 后台线程持续预读进环形队列，Read 只做内存拷贝：队列空就返回 0。
+			/// 这一点是“人声不阻塞音乐”的核心 —— MergePipe 对返回 0 的源直接跳过，
+			/// 音乐照常按自己的节奏读，人声只能“少给一拍”，不能“卡住别人”。
+			/// </summary>
+			private sealed class TtsSource : IAudioPassiveProducer
+			{
+				// 预读上限：约 40 秒的 48k/16bit/立体声。超过就让人声线程等，
+				// 而不是无限吃内存。
+				private const int MaxPending = 8 * 1024 * 1024;
+				private const int ReadChunk = 64 * 1024;
+
+				private readonly Stream stream;
+				private readonly Action onEnd;
+				private readonly float gain;
+				private readonly Thread readerThread;
+				private readonly object queueLock = new object();
+
+				private byte[] queue = new byte[256 * 1024];
+				private int head;
+				private int tail;
+				private volatile bool eof;
+				private volatile bool disposed;
+				private int ended;
+				private long consumed;
+				private long produced;
+
+				public TtsSource(Stream stream, float gain, Action onEnd)
+				{
+					this.stream = stream;
+					this.gain = gain;
+					this.onEnd = onEnd;
+					readerThread = new Thread(ReadLoop)
+					{
+						IsBackground = true,
+						Name = "ts3ab-tts-reader",
+					};
+					readerThread.Start();
+				}
+
+				private void ReadLoop()
+				{
+					var chunk = new byte[ReadChunk];
+					try
+					{
+						while (!disposed)
+						{
+							int read;
+							try { read = stream.Read(chunk, 0, chunk.Length); }
+							catch { break; }
+							if (read <= 0)
+								break;
+							Append(chunk, read);
+						}
+					}
+					finally
+					{
+						eof = true;
+					}
+				}
+
+				private void Append(byte[] data, int count)
+				{
+					while (!disposed)
+					{
+						lock (queueLock)
+						{
+							if (tail - head + count <= MaxPending)
+							{
+								if (tail + count > queue.Length)
+								{
+									// 先把 [head,tail) 挪到数组开头；挪不动就只能扩容。
+									var live = tail - head;
+									if (live + count > queue.Length)
+									{
+										var bigger = new byte[Math.Max(queue.Length * 2, live + count)];
+										Buffer.BlockCopy(queue, head, bigger, 0, live);
+										queue = bigger;
+									}
+									else
+									{
+										Buffer.BlockCopy(queue, head, queue, 0, live);
+									}
+									head = 0;
+									tail = live;
+								}
+								Buffer.BlockCopy(data, 0, queue, tail, count);
+								tail += count;
+								Interlocked.Add(ref produced, count);
+								return;
+							}
+						}
+						Thread.Sleep(10);
+					}
+				}
+
+				/// <summary>已被混音管线取走的字节数。</summary>
+				public long Consumed => Interlocked.Read(ref consumed);
+				/// <summary>ffmpeg 已产出的字节数。</summary>
+				public long Produced => Interlocked.Read(ref produced);
+
+				public int Read(byte[] buffer, int offset, int length, out Meta? meta)
+				{
+					meta = null;
+
+					int take;
+					lock (queueLock)
+					{
+						var available = tail - head;
+						if (available > 0)
+						{
+							take = Math.Min(available, length);
+							// 按 16bit 对齐，避免把一个样本劈成两半。
+							take &= ~1;
+							if (take <= 0)
+								return 0;
+							ApplyGain(queue, head, buffer, offset, take, gain);
+							head += take;
+							if (head == tail)
+								head = tail = 0;
+							Interlocked.Add(ref consumed, take);
+							return take;
+						}
+					}
+
+					// 队列空：立刻返回 0，绝不阻塞等待。播完了就通知上层。
+					if (eof && Interlocked.Exchange(ref ended, 1) == 0)
+						onEnd();
+					return 0;
+				}
+
+				private static void ApplyGain(byte[] src, int srcOffset, byte[] dst, int dstOffset, int count, float gain)
+				{
+					if (Math.Abs(gain - 1f) < 0.001f)
+					{
+						Buffer.BlockCopy(src, srcOffset, dst, dstOffset, count);
+						return;
+					}
+
+					for (var i = 0; i + 1 < count; i += 2)
+					{
+						var sample = (short)(src[srcOffset + i] | (src[srcOffset + i + 1] << 8));
+						var value = (int)(sample * gain);
+						if (value > short.MaxValue) value = short.MaxValue;
+						else if (value < short.MinValue) value = short.MinValue;
+						dst[dstOffset + i] = (byte)value;
+						dst[dstOffset + i + 1] = (byte)(value >> 8);
+					}
+				}
+
+				public void Dispose()
+				{
+					disposed = true;
+					try { stream.Dispose(); } catch { }
+					// 读线程可能正卡在 Sleep 背压里，最多等一小会儿，不 Join 太久。
+					try { readerThread.Join(TimeSpan.FromSeconds(1)); } catch { }
+				}
+			}
 		}
 
 		/// <summary>

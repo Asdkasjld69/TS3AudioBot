@@ -105,6 +105,8 @@ ts3ab-ctl seek <秒> | volume 60 | volume +10
 ts3ab-ctl playlist play|queue <歌单名>
 ts3ab-ctl send <目标> <内容>
 ts3ab-ctl send <目标> -          # 正文从 stdin 读，逐字保真
+ts3ab-ctl say [--voice stella|tide] <文本>   # 语音播报
+ts3ab-ctl say stop                            # 打断播报
 ```
 
 `send` 让模型能以 bot 的身份给指定客户端发私信，目标可以是昵称、
@@ -117,6 +119,75 @@ ts3ab-ctl send <目标> -          # 正文从 stdin 读，逐字保真
 昵称另有一层缓存兜底（记住在频道里说过话的人，用 uid 反查），
 进程重启后缓存清空，只覆盖重启后开过口的人。要彻底解决得在服务器上
 给 bot 的 ServerQuery 身份授予该权限。
+
+### 语音播报（TTS）
+
+用户明确要求「念出来 / 语音播报 / 读一遍」时，模型把要读的文本交给
+`ts3ab-ctl say`。插件调 DeepSeek 的整段合成接口（`/v1/tools/tts`），
+把返回的 PCM 喂给 ffmpeg 转成 48kHz 立体声，**作为一条额外音源并入
+`Player.MergePipe`**，与音乐逐样本混音后一起走
+`PreciseTimedPipe → EncoderPipe → CustomTargetPipe`。
+
+也就是说人声和音乐是**同时出声**的，不是二选一：音乐不暂停、时间轴继续走、
+拉流与加载都不被人声打断；人声也可以随时插进来，说多久都不影响音乐。
+
+```
+ts3ab-ctl say "文本"
+ts3ab-ctl say --voice tide "文本"     # 男声；不传默认 stella（女声）
+ts3ab-ctl say --voice tide -         # 正文从 stdin 读，逐字保真
+ts3ab-ctl say stop                   # 打断当前播报
+```
+
+四个行为约定：
+
+- **混音**：人声与音乐各占一条音源，在 `PassiveMergePipe` 里逐样本相加。
+  人声不是独占时间轴，所以两者互不阻塞。
+- **打断**：`say stop`、下一条 `@` 消息、或新的 `say` 都会立即停掉当前人声
+  （摘出混音并杀掉 ffmpeg），**音乐照旧播**。取消与超时是两条独立判定 ——
+  超时 Task 不挂取消令牌，否则 `Stop()` 会把它唤醒并被误报成「播报超时」。
+- **不抢麦**：人声源是非阻塞的（读不到数据就返回 `Read` 0），
+  `PassiveMergePipe` 对返回 0 的源直接跳过，音乐按自己的节奏继续读；
+  反过来，人声也不会因为音乐卡顿而被卡死在同一帧里。
+- **音色**：只有 `stella`（女声，默认）与 `tide`（男声），也接受
+  `female/male/女声/男声` 别名。**未知音色不报错，降级为默认 `stella`**，
+  返回文案里会注明「音色「xxx」未知，已用默认」并记一行 INFO ——
+  播报是辅助功能，不该因为用户随手写的名字（「低沉一点」）整条失败。
+
+混音的两个细节：
+
+- **增益**：音乐在播时人声按 `0.80` 输出，避免两条满幅信号相加后削顶；
+  没有音乐时用 `1.00`，独播不会偏小。日志会写明走的是哪一档。
+- **音量联动**：人声与音乐共用 `Player.Volume`（同一个 `VolumePipe`）。
+  把音乐音量调到很低时人声也会变小，这是同一条出口的必然结果。
+
+实现取舍：
+
+- 合成用 `format=pcm`（24kHz / 16-bit / 单声道裸流），没有 WAV 头，
+  可以直接喂 ffmpeg；若服务端仍回 WAV，按 `Content-Type` 或 `RIFF`
+  头自动识别。
+- 控制通道的 `say` 立即返回「开始播报」，合成与播放跑在后台。
+  一条语音可能长达数分钟，控制通道单次调用等不起；结果只写日志。
+- 播报文本先去掉代码块与 Markdown 记号、把换行压成句号，再截到 1000 字。
+- 响应中途断开按失败处理（`Content-Length` 不符）；HTTP 400/429/503、
+  内容审核失败都只记 WARN，不影响文字回复。
+- 播报启动与 `Stop()` 共用一把锁：Stop 先到，启动段就不会再把管线打开。
+- `Player.Stop()` 里「还有没有别的音源」用的是 `MergePipe` 的滞后快照，
+  可能在音乐 stop 时把人声一起按停。人声在播期间由 `say` 的看护循环
+  每 250ms 纠正一次 `Player.Paused`，保证它一定说得完；收尾时若音乐已停，
+  再把管线收回暂停态，避免空转。
+- 判断「音乐在不在播」用 `PlayManager.IsPlaying`，不是
+  `Player.CurrentPlayerSource != null` —— 后者在 `Stop()` 之后仍非空。
+- 人声源的预读队列上限 8MB（约 40 秒），超出后读线程等待消费，不会无限吃内存。
+
+安全与费用：
+
+- API key 优先取环境变量 `DEEPSEEK_API_KEY`，否则读
+  `/var/lib/ts3ab-codewhale/secrets/secrets.json` 的 `entries.deepseek`
+  （codewhale 自己的凭据文件，bot 用户可读）。
+- 语音从 bot 的频道语音通道播出，**私聊里的播报频道内其他人也能听到**；
+  提示词要求模型在涉及保密内容时先提醒用户。
+- 按字符计费（汉字算 2 个字符）。`say` 不新增权限位：能聊天的用户就能
+  让 bot 说话，沿用既有的信任模型。
 
 ### 通道与边界
 

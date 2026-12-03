@@ -195,14 +195,27 @@ namespace TS3AudioBot.Audio
 		}
 
 		/// <summary>Builds the ffmpeg argument prefix up to and including the input flag, injecting the
-		/// user configured extra input arguments (e.g. reconnect and buffer options for network streams).</summary>
-		private string BuildLinkConf()
+		/// user configured extra input arguments (e.g. reconnect and buffer options for network streams).
+		/// These arguments are for network inputs only: options like <c>-headers</c> or
+		/// <c>-reconnect</c> are http/network protocol options, and ffmpeg refuses to open a local
+		/// file at all if they are present ("Option headers not found").</summary>
+		private string BuildLinkConf(string url)
 		{
 			var extra = config.ExtraInputArgs.Value;
-			if (string.IsNullOrWhiteSpace(extra))
+			if (string.IsNullOrWhiteSpace(extra) || !IsNetworkSource(url))
 				return string.Concat(PreLinkConf, " ", InputLinkConf);
 			return string.Concat(PreLinkConf, " ", extra.Trim(), " ", InputLinkConf);
 		}
+
+		/// <summary>True for inputs that are fetched over the network and can take stream options.</summary>
+		private static bool IsNetworkSource(string url)
+			=> url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+			|| url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+			|| url.StartsWith("ftp://", StringComparison.OrdinalIgnoreCase)
+			|| url.StartsWith("icy://", StringComparison.OrdinalIgnoreCase)
+			|| url.StartsWith("rtmp://", StringComparison.OrdinalIgnoreCase)
+			|| url.StartsWith("rtsp://", StringComparison.OrdinalIgnoreCase)
+			|| url.StartsWith("mms://", StringComparison.OrdinalIgnoreCase);
 
 		private R<FfmpegInstance, string> StartFfmpegProcess(string url, TimeSpan? offsetOpt)
 		{
@@ -214,11 +227,11 @@ namespace TS3AudioBot.Audio
 			if (offset > TimeSpan.Zero)
 			{
 				var seek = string.Format(CultureInfo.InvariantCulture, @"-ss {0:hh\:mm\:ss\.fff}", offset);
-				arguments = string.Concat(seek, " ", BuildLinkConf(), url, PostLinkConf, " ", seek);
+				arguments = string.Concat(seek, " ", BuildLinkConf(url), url, PostLinkConf, " ", seek);
 			}
 			else
 			{
-				arguments = string.Concat(BuildLinkConf(), url, PostLinkConf);
+				arguments = string.Concat(BuildLinkConf(url), url, PostLinkConf);
 			}
 
 			var newInstance = new FfmpegInstance(

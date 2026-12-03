@@ -24,6 +24,10 @@ namespace TSLib.Audio
 		private readonly int[] accBuffer = new int[4096];
 
 		public int Count => safeProducerList.Length;
+		/// <summary>Live producer count, taken under the list lock. Unlike <see cref="Count"/>
+		/// this never lags behind the last Add/Remove, so it is safe for "is anything else
+		/// still playing" decisions right after a change.</summary>
+		public int CountLive { get { lock (listLock) return producerList.Count; } }
 		public bool IsReadOnly => false;
 
 		public void Add(IAudioPassiveProducer addProducer)
