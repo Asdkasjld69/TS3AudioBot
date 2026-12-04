@@ -324,6 +324,9 @@ namespace AdaptiveVolumeEqualizer
 		public volatile float MaxGainDb = 15f;
 
 		// Safety bounds for the adaptive controller.
+		// MinAdaptiveMaxGainDb is the conservative ceiling used right after a plugin reload
+		// (see Initialize) until the next track start locks its own. It is deliberately not
+		// a lower bound of the locked ceiling: a track that needs no boost must get none.
 		public volatile float MinAdaptiveMaxGainDb = 3f;
 		public volatile float MaxCutDb = 20f;
 		public volatile float NoiseCeilingDb = -55f;
@@ -374,6 +377,17 @@ namespace AdaptiveVolumeEqualizer
 		private double peakDb = MinDb;
 		private double effectiveMaxGainDb = 15.0;
 		private double adaptAccum;
+
+		// Boost-ceiling lock. The ceiling is decided once per track (so the gain cannot
+		// drift mid-track), but only after real signal has been seen: the first block of
+		// a track is often silence or a fade-in, and deriving the ceiling from it pinned
+		// the whole track at the maximum boost.
+		private const double BoostLockSeconds = 1.0;
+		private bool boostWindowArmed;
+		private bool boostWindowStarted;
+		private bool boostCeilingLocked;
+		private double boostWindowElapsed;
+		private double boostWindowMaxLevelDb = MinDb;
 
 		// Shared read-only snapshot for the command thread.
 		private volatile float reportedGainDb;
@@ -460,7 +474,17 @@ namespace AdaptiveVolumeEqualizer
 				// track starts from its own first block, not from wherever the previous
 				// one ended (usually a quiet outro, which used to leave a boost behind).
 				smoothedLevelDb = levelDb;
-				effectiveMaxGainDb = Clamp(settings.NoiseCeilingDb - levelDb, settings.MinAdaptiveMaxGainDb, settings.MaxGainDb);
+				// The first block must not decide the ceiling (see the fields above). Start at
+				// no boost and arm the window; step 3b locks it once audible material arrives.
+				// Starting at 0 also removes the old unconditional +3 dB: a track that is
+				// already loud enough must not be amplified just because the ceiling had a
+				// positive lower bound.
+				boostWindowArmed = true;
+				boostWindowStarted = false;
+				boostCeilingLocked = false;
+				boostWindowElapsed = 0.0;
+				boostWindowMaxLevelDb = MinDb;
+				effectiveMaxGainDb = 0.0;
 				currentGainDb = Clamp((settings.TargetDb + userDb) - levelDb, -settings.MaxCutDb, effectiveMaxGainDb);
 			}
 
@@ -475,6 +499,43 @@ namespace AdaptiveVolumeEqualizer
 			//    the gain, otherwise silence would let the gain drift up to its maximum.
 			bool gated = levelDb < settings.GateDb;
 			double levelForSmoothing = gated ? settings.GateDb : levelDb;
+
+			// 3b) Lock the boost ceiling from the first second of *actual* signal.
+			//     Blocks that are digitally silent (clamped to MinDb) neither start nor feed
+			//     the window, so a silent intro leaves the ceiling at 0 until music is heard.
+			//     The window keeps the *highest* level seen: with ceiling = NoiseCeiling -
+			//     level, a louder block yields a smaller boost, so the loudest part of the
+			//     intro sets the bound and the track is never boosted more than its opening
+			//     warrants. Note this deliberately does not consult `gated`: a user volume
+			//     turned far down makes real music sit below GateDb, and treating that as
+			//     silence would lock the ceiling at 0 for the whole track.
+			if (settings.Adaptive && boostWindowArmed && !boostCeilingLocked && levelDb > MinDb)
+			{
+				if (!boostWindowStarted)
+				{
+					boostWindowStarted = true;
+					boostWindowElapsed = 0.0;
+					boostWindowMaxLevelDb = levelDb;
+				}
+				else if (levelDb > boostWindowMaxLevelDb)
+				{
+					boostWindowMaxLevelDb = levelDb;
+				}
+
+				boostWindowElapsed += dt;
+				if (boostWindowElapsed >= BoostLockSeconds)
+				{
+					// Lower bound 0: a track that is already at or above the ceiling's usable
+					// range must not be amplified at all.
+					effectiveMaxGainDb = Clamp(settings.NoiseCeilingDb - boostWindowMaxLevelDb, 0.0, settings.MaxGainDb);
+					// Position the gain for this track's level right away, as the old reset did.
+					// Letting step 7 fade in from 0 would leave the first seconds of a quiet
+					// track audibly too soft (its release constant is 2 s), and a gated track
+					// never reaches step 7 at all.
+					currentGainDb = Clamp((settings.TargetDb + userDb) - boostWindowMaxLevelDb, -settings.MaxCutDb, effectiveMaxGainDb);
+					boostCeilingLocked = true;
+				}
+			}
 
 			// 5) Smooth the level (attack when it rises, release when it falls).
 			//    Frozen while an announcement holds the gain: the ducked music would
