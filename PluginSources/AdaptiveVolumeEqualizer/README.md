@@ -12,9 +12,25 @@ Roslyn 现场编译 `.cs` 插件，因此**不需要单独构建**，也不会�
 
 - **固定不变（规范）**：`target`（目标响度）。它永远不参与自适应。
 - **可自适应（约束/控制）**：
-  - 提升上限 `maxgain`：根据实测噪声底调整。噪声底越高，允许的提升越小，避免把底噪一起抬起来。
+  - 提升上限 `maxgain`：根据实测电平调整。素材越响，允许的提升越小，避免把底噪一起抬起来；
+    已经足够响的素材不加任何增益。
   - 释放时间 `release`：根据动态范围调整。动态范围越大，释放越慢，避免抽吸（pumping）。
 - **每曲重置**：订阅 `PlayManager.BeforeResourceStarted`，每首曲目开始时清空自适应统计。
+
+### 提升上限何时确定
+
+上限按曲锁定，曲内不再变化（曲内漂移会被听成音量在动）。确定时机不是「曲首第一个块」，而是
+**第一段真实信号之后的 1 秒**：
+
+- 数字静音块（电平被钳到 `MinDb`）既不计时也不参与统计，所以静音开头会让上限保持 0，直到音乐出现。
+- 窗口内取**最高**电平：由于 `上限 = NoiseCeilingDb - 电平`，越响的块算出的上限越小，
+  因此淡入会按它最响的部分定界，整首不会被过度提升。
+- 下界是 **0**，不是 3 dB：素材已经在天花板之上时上限为 0，不会被无条件放大。
+  `MinAdaptiveMaxGainDb` 只在插件刚重载、还没有曲目起始时作为保守上限。
+- 锁定那一刻直接按该电平定位增益，不靠 `GainRelease`（2 秒）慢慢爬，避免安静曲目前几秒偏轻。
+
+判静音用的是「是否被钳到 `MinDb`」而不是噪声门 `GateDb`：用户把音量调得很低时，真实音乐也可能低于
+`GateDb`，若把它当作静音，上限会整首锁在 0。
 
 ### 为什么 target 不参与自适应
 
@@ -55,14 +71,27 @@ T」，不改变 T 本身，所以自适应它们是安全的——前提是**�
 
 ## 在管线中的位置
 
-插在 `Player.StallCheckPipe` 与 `Player.VolumePipe` **之间**：
+插在 `Player.StallCheckPipe` 之后、`EncoderPipe` 之前：
 
 ```
-MergePipe -> TimePipe -> CheckActivePipe -> StallCheckPipe -> [Equalizer] -> VolumePipe -> EncoderPipe
+FfmpegProducer -> MusicVolumeProducer -> MergePipe -> TimePipe -> CheckActivePipe -> StallCheckPipe
+  -> [Equalizer] -> EncoderPipe
+
+TtsSource ---------(MergePipe.Add)-----^
 ```
 
-必须在 `VolumePipe` 之前：否则归一化会把用户用 `!volume` 设的音量一并归一化掉。`Dispose` 时会把
-管线接回原样。
+音乐音量已不再由 `VolumePipe` 施加：它移到了 `MusicVolumeProducer`，只包住音乐源（`MusicVolumeProducer`
+是 `MergePipe` 的固定成员）。`VolumePipe` 仍作为属性存在，但**不在输出链上**。
+
+为什么 Equalizer 在音乐音量之后：这样归一化不会把用户用 `!volume` 设的音量抵消掉。插件每 500 ms 采样
+`player.Volume`，把目标响度按用户音量平移（`TargetDb + userDb`），因此 `!volume` 与播报压低都仍然生效。
+
+**已知限制**：Equalizer 位于 `MergePipe` 之后，所以它同样作用于混入的音乐之外的音频——目前就是
+ChatBridge 的 TTS 播报。播报期间 `HoldGain` 只冻结「是否更新增益」，不会把增益清零，因此人声会继承
+音乐当时的增益（0 到 `maxgain` 之间）。若要让播报完全不受影响，需要把归一化移到音乐分支
+（`MusicVolumeProducer` 与 `MergePipe` 之间），这会改动 `Player` 的建链方式。
+
+`Dispose` 时会把管线接回原样。
 
 ## 部署
 
@@ -84,7 +113,8 @@ MergePipe -> TimePipe -> CheckActivePipe -> StallCheckPipe -> [Equalizer] -> Vol
    ```
 
    重载会重建音频管线，正在播放的歌会短暂中断，自适应统计与当前增益归零重收敛；
-   用户参数因已持久化而保留。
+   用户参数因已持久化而保留。若需要在重载后接着听，先记录当前曲目的 URI 与进度，重载后
+   `!play <URI>` 再 `!seek <秒>`。
 
 ### 仅从旧版本升级时需要
 
@@ -115,7 +145,12 @@ cp out/AdaptiveVolumeEqualizerPlugin.dll TS3AudioBot/bin/Release/netcoreapp3.1/p
 
 - 已验证：源码用 .NET SDK 针对已部署的 `TS3AudioBot.dll`/`TSLib.dll` 编译通过（0 警告 0 错误），
   即所有类型引用、方法签名、命令属性与 C# 8 语法均正确。
+- 已验证（单元级）：把插件源码编进临时探针，直接向 `AdaptiveEqualizerPipe` 喂 PCM 块验证增益行为。
+  同一段 -30 dBFS 素材、用户音量 80/60/40 时增益为 0/0/+0.5 dB（修复前恒为 +3 dB）；首块为静音与
+  首块为正常音乐得到相同的锁定上限（修复前相差 11.5 dB）；1 秒淡入按最响部分锁定；`adaptive off`
+  仍直接用 `maxgain`；安静素材仍能取得 `maxgain` 内的大部分提升；`HoldGain` 期间增益不被改写。
 - 已验证（运行实例）：`target -18` 与 `maxgain 5` 改完 unload+load 后仍保留，设置文件内容与状态一致；
   恢复的 `maxgain` 在重载后立刻作为生效上限，无需等自适应收敛。
-- 未验证：进程级重启（与本轮验证的插件重载走同一 `Initialize()` 路径）；实际音频听感与自适应收敛
-  效果（需要播放真实曲目）；`.cs` 运行时编译在本机环境是否可用。
+- 未验证：真实 ffmpeg 流里静音/淡入开头的出现频率；实际听感与削波（只在 `int16` 处钳位，没有
+  限幅器）；仓库单测套件——它面向 `netcoreapp3.1`，在只有 .NET 10 运行时的机器上 testhost 拒绝启动，
+  且该测试工程不包含本插件源码。
