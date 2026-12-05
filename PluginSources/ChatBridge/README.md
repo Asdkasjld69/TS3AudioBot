@@ -762,15 +762,22 @@ runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox /usr/local/bin/codewhale
   `get-gcores-new`、`get-autohome-trending`、`get-9to5mac-news`、`get-theverge-news`、
   `get-sogou-trending`（能出 40 余条，但首条是「全部结果」这类页面标签噪声）
 
-`get_webpage_content` 和 `web_search` 实测可用（Bing 走 `cn.bing.com`）；
+`get_webpage_content` 和 `web_search` 实测可用（Bing 走 `cn.bing.com`）。
 DuckDuckGo、Google 在本机不可达（前者 TCP 不响应，后者 `Network is unreachable`），
-所以 `search_engine="both"` 实际只有 Bing 出结果。
+而原来的默认值是 `search_engine="both"`，三个引擎并发跑，后两个只会白等到各自的
+10s 超时。现在 `patched/heventure_search_mcp/server.py` 把引擎强制收窄为 Bing：
+默认值改成 `bing`，传 `duckduckgo`/`google`/`both` 都会被忽略并回落到 bing，
+不再并发不可达的引擎。验证方式与结果见下方「成本与超时」。
 
 ### 成本与超时
 
-单次 MCP 调用实测 0.1–3s（Bing 搜索约 3s，个别源 30s 超时）；
+单次 MCP 调用实测 0.1–3s（Bing 搜索约 0.4–3s）；
 `mcp.json` 的 `execute_timeout` 设为 120s，低于插件的 `RunTimeout`（90s）——
 两者不一致时以插件的 90s 为准，先被杀的是整轮对话。
+
+引擎收窄后，`search_engine` 传 `both`/`duckduckgo`/`google` 也只会调用一次
+`search_bing`（桩测试确认三种取值都只命中 bing；真实网络查询 `search_engine="both"`
+耗时 0.41s，结果全部为 `bing_result`）。
 
 ## 清理记忆：初始状态 ≠ 清空
 
