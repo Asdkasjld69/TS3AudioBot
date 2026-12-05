@@ -801,12 +801,17 @@ codewhale 的 `bash` 工具不继承 `CODEWHALE_MEMORY_DB`，靠环境变量会�
 - 结束后 → `bot.GenerateStatusImage(playManager.IsPlaying, CurrentPlayData)`
   —— 播放中恢复曲目封面，未播放恢复休眠图，与「插件从未介入」时完全一致
 
-两个实现要点：
+三个实现要点：
 
 - 上传走 `SendCommandBase`，必须在 `DedicatedTaskScheduler` 上执行，否则抛
   `TaskSchedulerException`；恢复由 `Bot.GenerateStatusImage` 自己调度。
 - 恢复放在 `finally` 里，异常和超时都不会让头像卡在思考态；
   且排在 `Reply` 之后，避免「头像先恢复、消息后出现」的顺序错觉。
+- 思考期间要占住头像，否则会被播放事件顶掉：`AfterResourceStarted` 与
+  `PlaybackStopped` 都会调 `Bot.GenerateStatusImage`，一首歌在提问期间播完，
+  休眠图就会盖住思考提示图。插件在换图前取 `bot.SuppressStatusAvatar()` 的租约，
+  恢复前释放；`Bot` 侧用计数抑制 + epoch 让「已经取到缩略图、尚未上传」的旧更新
+  在上传前放弃，消除竞态窗口。
 
 服务器对头像上传有反洪水限制。当前每天花板是 5 秒冷却 + 并发 1，
 即最多每 5 秒两次上传，不会触顶。

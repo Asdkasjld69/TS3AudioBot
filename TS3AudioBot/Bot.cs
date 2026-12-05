@@ -10,6 +10,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using TS3AudioBot.Algorithm;
 using TS3AudioBot.Audio;
@@ -59,6 +60,11 @@ namespace TS3AudioBot
 		private readonly Player player;
 		private readonly Stats stats;
 		private readonly LocalizationManager localization;
+
+		// 状态头像的临时接管：外部（如 ChatBridge 的“思考中”提示图）可在自己显示
+		// 头像期间抑制自动更新，并用 epoch 让已在途的更新在上传前放弃。
+		private int statusAvatarSuppressCount;
+		private int statusAvatarEpoch;
 
 		public Bot(Id id, ConfBot config, BotInjector injector)
 		{
@@ -416,6 +422,35 @@ namespace TS3AudioBot
 			result.UnwrapToLog(Log);
 		}
 
+		/// <summary>
+		/// 暂停状态头像的自动更新，直到返回的租约被释放。
+		/// 抑制期间播放开始/结束不会再重刷头像；已经获取到缩略图、但尚未上传的
+		/// 更新会因 epoch 变化而在上传前放弃，避免覆盖调用方刚换上的头像。
+		/// 可嵌套持有，计数归零后恢复。
+		/// </summary>
+		public IDisposable SuppressStatusAvatar()
+		{
+			Interlocked.Increment(ref statusAvatarSuppressCount);
+			Interlocked.Increment(ref statusAvatarEpoch);
+			return new StatusAvatarLease(this);
+		}
+
+		private sealed class StatusAvatarLease : IDisposable
+		{
+			private Bot? owner;
+
+			public StatusAvatarLease(Bot owner) => this.owner = owner;
+
+			public void Dispose()
+			{
+				var bot = Interlocked.Exchange(ref owner, null);
+				if (bot is null)
+					return;
+				Interlocked.Decrement(ref bot.statusAvatarSuppressCount);
+				Interlocked.Increment(ref bot.statusAvatarEpoch);
+			}
+		}
+
 		public Task GenerateStatusImage(bool playing, PlayInfoEventArgs? startEvent)
 		{
 			return Scheduler.InvokeAsync(() => GenerateStatusImageInternal(playing, startEvent));
@@ -427,6 +462,16 @@ namespace TS3AudioBot
 
 			if (!config.GenerateStatusAvatar || isClosed)
 				return;
+
+			// 有人临时接管了头像（例如插件正在显示思考态），不要抢回来。
+			if (Volatile.Read(ref statusAvatarSuppressCount) > 0)
+			{
+				Log.Debug("Status avatar update skipped: suppressed by plugin");
+				return;
+			}
+
+			// 记录本次更新的代际；取缩略图可能耗时，期间被接管则放弃上传。
+			var epoch = Volatile.Read(ref statusAvatarEpoch);
 
 			static Stream? GetRandomFile(string? basePath, string prefix)
 			{
@@ -476,6 +521,12 @@ namespace TS3AudioBot
 				{
 					using (setStream)
 					{
+						if (epoch != Volatile.Read(ref statusAvatarEpoch)
+							|| Volatile.Read(ref statusAvatarSuppressCount) > 0)
+						{
+							Log.Debug("Status avatar update superseded before upload");
+							return;
+						}
 						// 走 Ts3Client 包装：它会按服务器的 i_client_max_avatar_filesize
 						// 压缩封面并降级重试，避免封面过大导致 permission_invalid_size。
 						await ts3client.UploadAvatar(setStream);
@@ -488,6 +539,9 @@ namespace TS3AudioBot
 			}
 			else
 			{
+				if (epoch != Volatile.Read(ref statusAvatarEpoch)
+					|| Volatile.Read(ref statusAvatarSuppressCount) > 0)
+					return;
 				var result = await ts3FullClient.DeleteAvatar();
 				result.UnwrapToLog(Log);
 			}

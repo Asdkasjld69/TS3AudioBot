@@ -365,6 +365,10 @@ namespace ChatBridge
 		private readonly ConcurrentDictionary<string, DateTime> passwordLast =
 			new ConcurrentDictionary<string, DateTime>();
 
+		// 思考态期间抑制 bot 自己的头像更新（播放开始/结束会重刷封面或休眠图），
+		// 否则一首歌在提问期间放完，思考提示图就被顶掉了。并发闸门是 1，不会串。
+		private IDisposable? statusAvatarLease;
+
 		// 昵称 -> uid。服务器常常没有给 bot 身份授予 b_virtualserver_client_list，
 		// 那样按昵称没法列出客户端；这里记住在频道里说过话的人，按 uid 反查作退路。
 		// 进程重启即清空，只覆盖“最近开过口”的人。
@@ -2421,6 +2425,9 @@ namespace ChatBridge
 			{
 				if (thinking)
 				{
+					// 先接管头像再上传，中间不留窗口给播放事件抢回去。
+					statusAvatarLease?.Dispose();
+					statusAvatarLease = bot.SuppressStatusAvatar();
 					// UploadAvatar 走 SendCommandBase，必须在专用调度线程上执行。
 					await scheduler.InvokeAsync(async () =>
 					{
@@ -2432,6 +2439,9 @@ namespace ChatBridge
 				}
 				else
 				{
+					// 先解除接管再交回 bot，否则恢复调用会被自己的抑制挡掉。
+					statusAvatarLease?.Dispose();
+					statusAvatarLease = null;
 					// 交回 bot 的原生逻辑：播放中恢复曲目封面，未播放恢复休眠图。
 					// 这与"从没被插件改过"时应有的头像完全一致。
 					await bot.GenerateStatusImage(playManager.IsPlaying, playManager.CurrentPlayData)
@@ -2564,6 +2574,9 @@ namespace ChatBridge
 			// 插件停用/热重载前尽力把未精炼的轮次冲出去；进程直接退出时可能来不及，
 			// 属于 best-effort，不影响主流程。
 			FlushPendingTurns();
+			// 停用/热重载前一定要交回头像租约，否则计数留在 Bot 里会一直抑制更新。
+			statusAvatarLease?.Dispose();
+			statusAvatarLease = null;
 			StopControlChannel();
 			// 退出前补一次采样，把最后一个 1 秒窗口里的音量改动落盘。
 			SampleMusicVolume();
