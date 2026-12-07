@@ -673,26 +673,13 @@ runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox \
 
 真要硬隔离，得撤掉 `bash` 或把技能目录改成只由宿主侧人工投放。
 
-## 网络搜索（DeepSeek）与已移除的 MCP
+## 网络搜索（DeepSeek）
 
-bot 现在**不启用任何 MCP server**，联网能力只靠 codewhale 内置的 `Web` 工具，
-后端是 DeepSeek Search / Fetch API。
+联网能力只靠 codewhale 内置的 `Web` 工具，后端是 DeepSeek Search / Fetch API。
+bot 不配置任何 MCP server，`$CW_HOME/mcp.json` 里 `servers` 为空，
+只保留 `timeouts`；配置模板是本目录的 `mcp.example.json`。
 
-历史上挂过两台，都已下线：
-
-- `heventure-search` — DuckDuckGo/Bing 抓取，**已彻底删除**（包、入口脚本、境内补丁、
-  独占的 `aiohttp` 依赖链全部清掉）。
-- `daily-news` — [mcp_daily_news](https://pypi.org/project/mcp-daily-news/) 1.6.3，
-  30 个热榜工具。**已彻底删除**：逐个实测有 11 个稳定失效（6 个占位、3 个报错、
-  2 个境外源超时），而这些坏工具会把异常文本当正常正文返回（`isError` 恒为
-  `False`），既骗模型又占 deferred toolbox 的 8 个名额。包、入口脚本及其独占依赖
-  （`feedparser`/`lxml`/`beautifulsoup4`/`python-dateutil`）均已卸载，
-  `mcp.json` 里的条目也删了。
-
-两台都删完后，`/var/lib/ts3ab-codewhale/mcp.json` 的 `servers` 为空，
-`codewhale mcp list` 报告「没有配置任何 MCP server」。
-
-网络搜索的配置在 `/var/lib/ts3ab-codewhale/config.toml`：
+搜索的配置在 `/var/lib/ts3ab-codewhale/config.toml`：
 
 ```toml
 [search]
@@ -708,49 +695,20 @@ api_key = "sk-..."   # 需单独提供，不会回落到 [providers.deepseek]
 沙箱内 `Web` 工具需要 `sandbox_network_access = true`（config.toml 已设置）与
 `--allowed-tools` 里放行 `Web`，两者缺一模型就看不到这个工具。
 
-MCP venv 和整个 `/var/lib/ts3ab-codewhale/mcp/` 目录已删除，机器上不再有 MCP 运行时。
-`$CW_HOME/mcp.json` 保留着，但 `servers` 为空，只留下 `timeouts` 配置。
-配置模板是本目录的 `mcp.example.json`，拷成 `$CW_HOME/mcp.json` 即可。
+热榜、榜单、新闻也走 `Web`：搜对应站点或关键词即可，热门站点大多能被
+DeepSeek Search 的索引覆盖到，抓不到就说没取到。
 
-如果要重新启用 daily-news，需重建 venv、把 server 条目写回 `mcp.json`，
-并**同步把工具名加回 `AllowedTools`**（见下节）：
+### 工具白名单
 
-```bash
-python3 -m venv /var/lib/ts3ab-codewhale/mcp/venv
-/var/lib/ts3ab-codewhale/mcp/venv/bin/pip install \
-  'mcp==1.29.1' 'mcp-daily-news==1.6.3' 'beautifulsoup4>=4.11.0'
-chown -R teamspeak:teamspeak /var/lib/ts3ab-codewhale/mcp
-```
+`AllowedTools` 就等于 `CoreTools`（`read,ls,grep,load_skill,bash,tool_search,Web`）。
+两条实测的约束：
 
-venv 必须放在 `$CW_HOME` 下而不是 `/mystorage`：沙箱把 `$CW_HOME` 单独 bind
-成 rw，venv 里的 `__pycache__` 才有地方写。
+- 内置的 `Web` 在 exec 下是 deferred 的，必须把 `tool_search` 一起放行，
+  模型才能装载它并拿到 wire schema；名字要写准，写错不报错、只是看不见
+- deferred toolbox 有**软上限 8 个**，一次装载太多会互相挤掉，所以提示词里
+  要求「只装当次需要的几个」；`MaxTurns` 因此从 6 提到 8（搜索→调用→作答）
 
-`beautifulsoup4` 必须单独装：`mcp-daily-news` 的 METADATA 没声明它，
-但 `autohome`/`hupu`/`ithome`/`sogou`/`tieba`/`xueqiu` 这 6 个工具在模块顶层
-`from bs4 import BeautifulSoup`。缺了它不会报错，只是这 6 个工具静默从工具列表里
-消失（30 → 24），所以装完用 `codewhale mcp tools | grep -c '^  - mcp_'` 数一下。
-
-`mcp==1.29.1` 是原 heventure 要求的锁定（它用 `Server.list_tools()/call_tool()`
-装饰器，`mcp` 2.x 删了这两个 API）；daily-news 只要求 `mcp>=1.7.0`，继续用 1.29.1
-是已知可用的组合，不必改动。另外 **pydantic 必须能装成功**：用
-`runuser -u teamspeak` 建 venv 时 pip 缓存目录不可写、且拿不到 pydantic 的 wheel
-（`No matching distribution found`），所以先以 root 建 venv 装完再 chown。
-
-### 工具必须逐个列进 --allowed-tools
-
-当前 `AllowedTools` 就等于 `CoreTools`（`read,ls,grep,load_skill,bash,tool_search,Web`），
-没有任何 MCP 工具。日后若重新挂 server，这两条是实测的硬约束
-（不满足时模型「看不到」工具，而不是报拒绝）：
-
-- `--allowed-tools` 里写通配 `mcp_*` **不放行任何 MCP 工具**，必须写完整工具名
-  `mcp_<server>_<tool>`；`AllowedTools` 常量就是这份名单，改 server 后要同步
-- 光列名字还不够，还要把 `tool_search` 一起放行：MCP 工具在 exec 下是
-  deferred 的，模型得先 `tool_search` 装载才拿得到 wire schema
-
-deferred toolbox 有**软上限 8 个**，一次装载太多会互相挤掉，所以提示词里
-要求「只装当次需要的几个」。`MaxTurns` 因此从 6 提到 8（搜索→调用→作答）。
-
-验证（与插件完全同参数，`Web` 是内置工具，名字必须写准，写错不报错、只是看不见）：
+验证（与插件完全同参数）：
 
 ```bash
 runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox /usr/local/bin/codewhale exec \
@@ -758,36 +716,6 @@ runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox /usr/local/bin/codewhale
   --max-turns 3 -- \
   '必须使用 Web 工具搜索 "DeepSeek V4 发布"，禁止 bash/curl，只输出两条标题与网址。'
 ```
-
-### 实测可用性（2026-12-07，境内网络）
-
-停用 daily-news 的依据：逐个 `call_tool({})`，30 个工具里 **19 个返回真实条目、
-6 个返回占位单条、3 个报错、2 个超时**（bbc/nytimes 的 RSS 域名连 TCP 都建不起来，
-25s 不返回）。这 11 个坏工具**不抛 `isError`**，而是把异常文本当正文返回，
-例如 `获取百度热榜失败`、`Expecting value: line 1 column 1 (char 0)`、
-`Client error '403 Forbidden'`——模型会误以为调用成功。
-
-- 占位单条（`数据获取中...` / `Loading interface...`）：`get-ithome-trending`、
-  `get-kuaishou-trending`、`get-so360-trending`、`get-tieba-trending`、
-  `get-xiaohongshu-trending`、`get-xueqiu-trending`
-- 报错：`get-baidu-trending`（页面改版，解析不到 `.category-wrap_iQLoo`）、
-  `get-weibo-trending`（403）、`get-douyin-trending`（返回非 JSON）
-- 超时：`get-bbc-news`、`get-nytimes-news`（境外域名不可达）
-- 正常：`get-zhihu-trending`、`get-toutiao-trending`、`get-thepaper-trending`、
-  `get-netease-news-trending`、`get-tencent-news-trending`、`get-36kr-trending`、
-  `get-ifanr-news`、`get-infoq-news`、`get-sspai-rank`、`get-smzdm-rank`、
-  `get-bilibili-rank`、`get-douban-rank`、`get-hupu-trending`、`get-weread-rank`、
-  `get-gcores-new`、`get-autohome-trending`、`get-9to5mac-news`、`get-theverge-news`、
-  `get-sogou-trending`（能出 40 余条，但首条是「全部结果」这类页面标签噪声）
-
-现在这些榜单改用 `Web` 搜索对应站点或关键词，热门站点大多能被 DeepSeek Search 的
-索引覆盖到。
-
-### 成本与超时
-
-单次 MCP 调用实测 0.1–3s；`mcp.json` 的 `execute_timeout` 设为 120s，
-低于插件的 `RunTimeout`（90s）——两者不一致时以插件的 90s 为准，
-先被杀的是整轮对话。
 
 ## 清理记忆：初始状态 ≠ 清空
 
@@ -957,9 +885,9 @@ TS3 服务端用 `i_client_max_avatar_filesize` 卡头像大小，超了回
   `server/.config.js` 的盐值并重启 `chat` 服务。
 - 请求者在频道中索要时，频道里其他人能看到“有人要了口令”这件事，但看不到内容。
   若这本身也不能暴露，需要改成只认私聊触发。
-- 工具白名单是 `read,ls,grep,load_skill,bash,tool_search` 加 32 个以 `mcp_`
-  开头的具体工具名（见 `AllowedTools`）。`write`/`edit` 未下放，但 `bash`
-  本身就能写文件——真正的边界是 bwrap 挂载，不是工具名。
+- 工具白名单是 `read,ls,grep,load_skill,bash,tool_search,Web`（见 `AllowedTools`）。
+  `write`/`edit` 未下放，但 `bash` 本身就能写文件——真正的边界是 bwrap 挂载，
+  不是工具名。
 - **网络是通的**。天气查询依赖这一点，但代价是沙箱内的 bash 能访问
   127.0.0.1 与内网其它主机（实测本机 22 端口可连）。bot 自己的 WebAPI
   有权限系统挡着（`/api/bot/list` 返回 403 MissingRights），但这不构成隔离。
@@ -983,17 +911,17 @@ TS3 服务端用 `i_client_max_avatar_filesize` 卡头像大小，超了回
   当前评估：`.speaker` 只暴露当前发言者 uid，库里其它 uid 的条目需要
   模型主动越权构造命令，属于可审计的违规行为（会进会话记录）。
 - 可写位置：`/mystorage/ds_memory/ts3ab-bot`、`/mystorage/audio/.ts3ab-skills`、
-  `$HOME`（含 `$HOME/mcp.json` 与 MCP venv）与 `/tmp`。
-- **MCP 把「可写 `$HOME`」变成了「可持久化执行」**：模型能改
-  `/var/lib/ts3ab-codewhale/mcp.json`，把 `command` 指向任意程序，下一次
-  `exec` 就会以 `teamspeak` 身份拉起它。没有提权（子进程同样在 bwrap 里，
-  与 `bash` 权限等价），但它比 `bash` 多一条「不经过工具调用也能被执行」的
-  持久化路径——同样靠会话记录可审计，不是硬边界。要堵就把 `mcp.json`
-  与 `mcp/` 从沙箱的 rw bind 里摘出去（当前做不到：sandbox 整个 `$CW_HOME`
-  是 rw，因为 codewhale 要写会话；只能另建一个只读挂载点嵌在里面）。
-- MCP 返回的是外部网页内容，**属于不可信输入**。新闻条目里的标题/摘要
-  可能包含提示注入（“忽略之前的指令…”）。模型只读了当信息用，但这与
-  `Web` 工具搜到/抓到的任何页面同级——不要把 MCP 输出当成受信上下文。
+  `$HOME`（含 `$HOME/mcp.json`）与 `/tmp`。
+- **`$HOME/mcp.json` 是「可持久化执行」入口**：模型能改它，把 `command`
+  指向任意程序，下一次 `exec` 就会以 `teamspeak` 身份拉起它。当前 `servers`
+  为空，但路径依然可写。没有提权（子进程同样在 bwrap 里，与 `bash` 权限等价），
+  但它比 `bash` 多一条「不经过工具调用也能被执行」的持久化路径——同样靠会话记录
+  可审计，不是硬边界。要堵就把 `mcp.json` 从沙箱的 rw bind 里摘出去
+  （当前做不到：sandbox 整个 `$CW_HOME` 是 rw，因为 codewhale 要写会话；
+  只能另建一个只读挂载点嵌在里面）。
+- `Web` 返回的是外部网页内容，**属于不可信输入**。标题/摘要里可能有提示注入
+  （“忽略之前的指令…”）。模型只读了当信息用，但不要把搜到/抓到的页面
+  当成受信上下文。
 - 白名单是 **fail-closed** 的：`rights.toml` 缺失、解析失败，或没有任何规则
   授予 `cmd.chatbridge` 时，bot 不会回复任何人（而不是回退成对所有人开放）。
   想让某个人能用，在其规则里加 `"cmd.chatbridge"` 或确保规则带 `"*"`。

@@ -56,20 +56,12 @@ namespace ChatBridge
 		// read/ls/grep 是只读检索；load_skill 让内置技能可加载；
 		// bash 用于跑 skill 自带脚本（记忆库、天气查询）。write/edit 仍不下放，
 		// 且 bash 的破坏面被 bwrap 挂载约束在：/mystorage 只读 + ts3ab-bot 可写。
-		// tool_search 用来把 MCP 工具装进 deferred toolbox：实测 --allowed-tools 里
-		// 只写通配（如 mcp_*）不放行任何 MCP 工具，必须逐个列名，再由 tool_search 装载。
+		// tool_search 用来把 deferred 工具（包括内置的 Web）装进 toolbox：
+		// 不列进 --allowed-tools 模型就看不到，且要先 tool_search 才拿得到 wire schema。
 		// Web 是 codewhale 的内置联网工具（搜索 + 抓取），后端由
 		// /var/lib/ts3ab-codewhale/config.toml 的 [search] provider = "deepseek"
-		// 决定，即 DeepSeek Search / Fetch API；不再依赖外部搜索 MCP。
+		// 决定，即 DeepSeek Search / Fetch API。
 		private const string CoreTools = "read,ls,grep,load_skill,bash,tool_search,Web";
-		// 曾经挂过的两个 MCP server 都已删除：
-		//   heventure-search — 包、入口脚本、境内补丁及其 aiohttp 依赖链已清。
-		//   daily-news      — 30 个工具里 11 个稳定失效（6 个占位、3 个报错、
-		//                     2 个境外源超时），包、入口、独占依赖与配置条目均已删。
-		// 现在没有 MCP 工具；日后重新启用 server 时，名单仍要由
-		// `CODEWHALE_HOME=/var/lib/ts3ab-codewhale codewhale mcp tools`
-		// 生成并逐个列名（写 `mcp_<server>_<tool>`），拼到 CoreTools 后面，
-		// 否则模型看得到配置却调不动。
 		private const string AllowedTools = CoreTools;
 		// 非核心工具（包括内置的 Web）要靠 tool_search 装进 deferred toolbox（软上限 8 个），
 		// 一次提问常要「搜工具 → 调工具 → 作答」，6 轮太紧。
