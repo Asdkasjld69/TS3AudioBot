@@ -673,17 +673,20 @@ runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox \
 
 真要硬隔离，得撤掉 `bash` 或把技能目录改成只由宿主侧人工投放。
 
-## MCP 工具（新闻）与网络搜索（DeepSeek）
+## 网络搜索（DeepSeek）与已移除的 MCP
 
-bot 的 codewhale 只挂一台 MCP server，配置在 `/var/lib/ts3ab-codewhale/mcp.json`
-（属主 `teamspeak`，`0600`）：
+bot 现在**不启用任何 MCP server**，联网能力只靠 codewhale 内置的 `Web` 工具，
+后端是 DeepSeek Search / Fetch API。
 
+历史上挂过两台，都已下线：
+
+- `heventure-search` — DuckDuckGo/Bing 抓取，**已彻底删除**（包、入口脚本、境内补丁、
+  独占的 `aiohttp` 依赖链全部清掉）。
 - `daily-news` — [mcp_daily_news](https://pypi.org/project/mcp-daily-news/) 1.6.3，
-  30 个热榜工具（知乎/微博/头条/澎湃/IT之家/36 氪/网易/B 站/豆瓣/雪球等）
-
-原来的 `heventure-search` MCP（DuckDuckGo/Bing 抓取）已连同 venv 包、入口脚本、境内补丁
-全部移除（它独占的 `aiohttp` 依赖链也一并清掉）；网络搜索改由 codewhale 内置 `Web` 工具
-承担，后端是 DeepSeek Search / Fetch API。
+  30 个热榜工具。**已停用**：逐个实测有 11 个稳定失效（6 个占位、3 个报错、
+  2 个境外源超时），而这些坏工具会把异常文本当正常正文返回（`isError` 恒为
+  `False`），既骗模型又占 deferred toolbox 的 8 个名额。包与配置保留在
+  `/var/lib/ts3ab-codewhale/mcp/`，`mcp.json` 里 `enabled: false`，需要时可整块恢复。
 
 网络搜索的配置在 `/var/lib/ts3ab-codewhale/config.toml`：
 
@@ -701,10 +704,13 @@ api_key = "sk-..."   # 需单独提供，不会回落到 [providers.deepseek]
 沙箱内 `Web` 工具需要 `sandbox_network_access = true`（config.toml 已设置）与
 `--allowed-tools` 里放行 `Web`，两者缺一模型就看不到这个工具。
 
-MCP venv：`/var/lib/ts3ab-codewhale/mcp/venv`（属主 `teamspeak`）。
-放在这里而不是 `/mystorage`，是因为沙箱把 `$CW_HOME` 单独 bind 成 rw，
-venv 里的 `__pycache__` 才有地方写。
+MCP venv 仍保留在 `/var/lib/ts3ab-codewhale/mcp/venv`（属主 `teamspeak`），
+只为回退 daily-news 时不用重装。放在这里而不是 `/mystorage`，是因为沙箱把
+`$CW_HOME` 单独 bind 成 rw，venv 里的 `__pycache__` 才有地方写。
 配置模板是本目录的 `mcp.example.json`，拷成 `$CW_HOME/mcp.json` 即可。
+
+如果真要重新启用 daily-news，把 `mcp.json` 里 `enabled` 改回 `true`，
+并**同步把工具名加回 `AllowedTools`**（见下节）。重建 venv 的命令：
 
 ```bash
 python3 -m venv /var/lib/ts3ab-codewhale/mcp/venv
@@ -728,7 +734,9 @@ install -o teamspeak -g teamspeak -m 600 \
 
 ### 工具必须逐个列进 --allowed-tools
 
-实测的两条硬约束（不满足时模型「看不到」工具，而不是报拒绝）：
+当前 `AllowedTools` 就等于 `CoreTools`（`read,ls,grep,load_skill,bash,tool_search,Web`），
+没有任何 MCP 工具。日后若重新挂 server，这两条是实测的硬约束
+（不满足时模型「看不到」工具，而不是报拒绝）：
 
 - `--allowed-tools` 里写通配 `mcp_*` **不放行任何 MCP 工具**，必须写完整工具名
   `mcp_<server>_<tool>`；`AllowedTools` 常量就是这份名单，改 server 后要同步
@@ -738,41 +746,38 @@ install -o teamspeak -g teamspeak -m 600 \
 deferred toolbox 有**软上限 8 个**，一次装载太多会互相挤掉，所以提示词里
 要求「只装当次需要的几个」。`MaxTurns` 因此从 6 提到 8（搜索→调用→作答）。
 
-验证（与插件完全同参数）：
-
-```bash
-ALLOWED="read,ls,grep,load_skill,bash,tool_search,Web,$(CODEWHALE_HOME=/var/lib/ts3ab-codewhale \
-  codewhale mcp tools | sed -n 's/^  - \(mcp_[^:]*\):.*/\1/p' | paste -sd,)"
-runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox /usr/local/bin/codewhale exec \
-  --auto --sandbox workspace-write --allowed-tools "$ALLOWED" --max-turns 8 -- \
-  '先 tool_search 搜 "news"，再调用 mcp_daily-news_get-zhihu-trending 列出前两条标题。'
-```
-
-网络搜索用同一套参数验证（`Web` 是内置工具，名字必须写准，写错不报错、只是看不见）：
+验证（与插件完全同参数，`Web` 是内置工具，名字必须写准，写错不报错、只是看不见）：
 
 ```bash
 runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox /usr/local/bin/codewhale exec \
-  --auto --sandbox workspace-write --allowed-tools "Web" --max-turns 3 -- \
+  --auto --sandbox workspace-write --allowed-tools "read,ls,grep,load_skill,bash,tool_search,Web" \
+  --max-turns 3 -- \
   '必须使用 Web 工具搜索 "DeepSeek V4 发布"，禁止 bash/curl，只输出两条标题与网址。'
 ```
 
-### 实测可用性（2026-12，境内网络）
+### 实测可用性（2026-12-07，境内网络）
 
-逐个调用 30 个新闻工具的结果：**19 个返回真实条目，6 个返回占位单条，5 个报错**。
-提示词里已要求模型「取不到就说取不到」，因为这 11 个源会安静地骗人：
+停用 daily-news 的依据：逐个 `call_tool({})`，30 个工具里 **19 个返回真实条目、
+6 个返回占位单条、3 个报错、2 个超时**（bbc/nytimes 的 RSS 域名连 TCP 都建不起来，
+25s 不返回）。这 11 个坏工具**不抛 `isError`**，而是把异常文本当正文返回，
+例如 `获取百度热榜失败`、`Expecting value: line 1 column 1 (char 0)`、
+`Client error '403 Forbidden'`——模型会误以为调用成功。
 
 - 占位单条（`数据获取中...` / `Loading interface...`）：`get-ithome-trending`、
   `get-kuaishou-trending`、`get-so360-trending`、`get-tieba-trending`、
   `get-xiaohongshu-trending`、`get-xueqiu-trending`
 - 报错：`get-baidu-trending`（页面改版，解析不到 `.category-wrap_iQLoo`）、
-  `get-weibo-trending`（403）、`get-douyin-trending`（返回非 JSON）、
-  `get-bbc-news` 与 `get-nytimes-news`（境外域名不可达）
-- 稳定好用：`get-zhihu-trending`、`get-toutiao-trending`、`get-thepaper-trending`、
+  `get-weibo-trending`（403）、`get-douyin-trending`（返回非 JSON）
+- 超时：`get-bbc-news`、`get-nytimes-news`（境外域名不可达）
+- 正常：`get-zhihu-trending`、`get-toutiao-trending`、`get-thepaper-trending`、
   `get-netease-news-trending`、`get-tencent-news-trending`、`get-36kr-trending`、
   `get-ifanr-news`、`get-infoq-news`、`get-sspai-rank`、`get-smzdm-rank`、
   `get-bilibili-rank`、`get-douban-rank`、`get-hupu-trending`、`get-weread-rank`、
   `get-gcores-new`、`get-autohome-trending`、`get-9to5mac-news`、`get-theverge-news`、
   `get-sogou-trending`（能出 40 余条，但首条是「全部结果」这类页面标签噪声）
+
+现在这些榜单改用 `Web` 搜索对应站点或关键词，热门站点大多能被 DeepSeek Search 的
+索引覆盖到。
 
 ### 成本与超时
 

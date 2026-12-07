@@ -11,7 +11,7 @@
       "env": {
         "DAILY_NEWS_HIDDEN_FIELDS": "cover"
       },
-      "enabled": true,
+      "enabled": false,
       "required": false
     }
   }

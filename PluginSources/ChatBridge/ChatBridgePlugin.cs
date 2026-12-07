@@ -62,44 +62,17 @@ namespace ChatBridge
 		// /var/lib/ts3ab-codewhale/config.toml 的 [search] provider = "deepseek"
 		// 决定，即 DeepSeek Search / Fetch API；不再依赖外部搜索 MCP。
 		private const string CoreTools = "read,ls,grep,load_skill,bash,tool_search,Web";
-		// MCP 工具（/var/lib/ts3ab-codewhale/mcp.json 里启用的 server 导出）。
-		// 名单由 `CODEWHALE_HOME=/var/lib/ts3ab-codewhale codewhale mcp tools` 生成，
-		// 增删 server 或工具后要同步这里，否则模型看得到配置却调不动。
-		// heventure-search 已移除（包、入口脚本、境内补丁均已删除），
-		// 网络搜索改走内置 Web 工具 + DeepSeek Search / Fetch API。
-		private const string McpTools =
-			"mcp_daily-news_get-36kr-trending," +
-			"mcp_daily-news_get-9to5mac-news," +
-			"mcp_daily-news_get-autohome-trending," +
-			"mcp_daily-news_get-baidu-trending," +
-			"mcp_daily-news_get-bbc-news," +
-			"mcp_daily-news_get-bilibili-rank," +
-			"mcp_daily-news_get-douban-rank," +
-			"mcp_daily-news_get-douyin-trending," +
-			"mcp_daily-news_get-gcores-new," +
-			"mcp_daily-news_get-hupu-trending," +
-			"mcp_daily-news_get-ifanr-news," +
-			"mcp_daily-news_get-infoq-news," +
-			"mcp_daily-news_get-ithome-trending," +
-			"mcp_daily-news_get-kuaishou-trending," +
-			"mcp_daily-news_get-netease-news-trending," +
-			"mcp_daily-news_get-nytimes-news," +
-			"mcp_daily-news_get-smzdm-rank," +
-			"mcp_daily-news_get-so360-trending," +
-			"mcp_daily-news_get-sogou-trending," +
-			"mcp_daily-news_get-sspai-rank," +
-			"mcp_daily-news_get-tencent-news-trending," +
-			"mcp_daily-news_get-thepaper-trending," +
-			"mcp_daily-news_get-theverge-news," +
-			"mcp_daily-news_get-tieba-trending," +
-			"mcp_daily-news_get-toutiao-trending," +
-			"mcp_daily-news_get-weibo-trending," +
-			"mcp_daily-news_get-weread-rank," +
-			"mcp_daily-news_get-xiaohongshu-trending," +
-			"mcp_daily-news_get-xueqiu-trending," +
-			"mcp_daily-news_get-zhihu-trending";
-		private const string AllowedTools = CoreTools + "," + McpTools;
-		// MCP 工具要靠 tool_search 装进 deferred toolbox（软上限 8 个），
+		// 曾经挂过的两个 MCP server 都已移除：
+		//   heventure-search — 包、入口脚本、境内补丁已删，搜索改走内置 Web。
+		//   daily-news      — 30 个工具里 11 个稳定失效（6 个占位、3 个报错、
+		//                     2 个境外源超时），已整体不用；包留在 venv 里，
+		//                     server 在 mcp.json 中停用，需要时可恢复。
+		// 现在没有 MCP 工具；日后重新启用 server 时，名单仍要由
+		// `CODEWHALE_HOME=/var/lib/ts3ab-codewhale codewhale mcp tools`
+		// 生成并逐个列名（写 `mcp_<server>_<tool>`），拼到 CoreTools 后面，
+		// 否则模型看得到配置却调不动。
+		private const string AllowedTools = CoreTools;
+		// 非核心工具（包括内置的 Web）要靠 tool_search 装进 deferred toolbox（软上限 8 个），
 		// 一次提问常要「搜工具 → 调工具 → 作答」，6 轮太紧。
 		private const int MaxTurns = 8;
 		private const int ReplyChunkBytes = 900;
@@ -203,13 +176,10 @@ namespace ChatBridge
 			"不要罗列目录清单、目录结构或绝对路径，只引用必要的文件名或行号。" +
 			"不要粘贴整段文件内容、大段代码或命令输出原文。" +
 			"控制 bot 用 ts3ab-ctl：播放用 play/queue/pause/stop 等；" +
-			"查新闻/热榜时，先用 tool_search 搜到对应的 mcp_daily-news_* 工具再调用" +
-			"（知乎/微博/头条/澎湃/IT之家/36 氪/网易/B 站等），只装当次需要的那几个；" +
 			"要上网搜索或读网页正文时用内置 Web 工具：搜索用 action=search，" +
 			"读网页用 action=fetch 并给它 URL；搜索语法支持 site:/lang:/after:/before:，用 - 前缀排除某个词。" +
 			"搜索没有匹配或抓取失败时就直说没取到，不要用常识补造。" +
-			"MCP 接口经常返回占位或空结果（如「数据获取中...」「Loading interface...」、" +
-			"只有一条标题的榜单），遇到就直说没取到，不要用常识补造条目或热度。" +
+			"问热榜、榜单、新闻时用 Web 搜对应站点或关键词，搜不到就说没找到。" +
 			"需要给指定用户发私信时用 ts3ab-ctl send <目标> <内容>，" +
 			"目标是昵称、#clientId 或 uid:；正文要逐字保留就用 send <目标> - 从 stdin 传入。" +
 			"用户明确要求「念出来 / 语音播报 / 读一遍 / 用语音说」时才用 ts3ab-ctl say 播报，不要每条回复都念；" +
