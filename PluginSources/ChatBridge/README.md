@@ -708,15 +708,11 @@ api_key = "sk-..."   # 需单独提供，不会回落到 [providers.deepseek]
 沙箱内 `Web` 工具需要 `sandbox_network_access = true`（config.toml 已设置）与
 `--allowed-tools` 里放行 `Web`，两者缺一模型就看不到这个工具。
 
-MCP venv 仍保留在 `/var/lib/ts3ab-codewhale/mcp/venv`（属主 `teamspeak`），
-现在只剩 `mcp` SDK 及其依赖链，没有任何 server 使用它。保留它只是为了回退时
-不用重新建 venv；不需要回退的话可以直接删掉整个 `mcp/` 目录。
-放在这里而不是 `/mystorage`，是因为沙箱把 `$CW_HOME` 单独 bind 成 rw，
-venv 里的 `__pycache__` 才有地方写。
-配置模板是本目录的 `mcp.example.json`（现在 `servers` 为空），
-拷成 `$CW_HOME/mcp.json` 即可。
+MCP venv 和整个 `/var/lib/ts3ab-codewhale/mcp/` 目录已删除，机器上不再有 MCP 运行时。
+`$CW_HOME/mcp.json` 保留着，但 `servers` 为空，只留下 `timeouts` 配置。
+配置模板是本目录的 `mcp.example.json`，拷成 `$CW_HOME/mcp.json` 即可。
 
-如果要重新启用 daily-news，需要重装包、把 server 条目写回 `mcp.json`，
+如果要重新启用 daily-news，需重建 venv、把 server 条目写回 `mcp.json`，
 并**同步把工具名加回 `AllowedTools`**（见下节）：
 
 ```bash
@@ -725,6 +721,9 @@ python3 -m venv /var/lib/ts3ab-codewhale/mcp/venv
   'mcp==1.29.1' 'mcp-daily-news==1.6.3' 'beautifulsoup4>=4.11.0'
 chown -R teamspeak:teamspeak /var/lib/ts3ab-codewhale/mcp
 ```
+
+venv 必须放在 `$CW_HOME` 下而不是 `/mystorage`：沙箱把 `$CW_HOME` 单独 bind
+成 rw，venv 里的 `__pycache__` 才有地方写。
 
 `beautifulsoup4` 必须单独装：`mcp-daily-news` 的 METADATA 没声明它，
 但 `autohome`/`hupu`/`ithome`/`sogou`/`tieba`/`xueqiu` 这 6 个工具在模块顶层
