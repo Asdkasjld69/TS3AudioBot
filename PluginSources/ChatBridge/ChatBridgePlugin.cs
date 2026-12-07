@@ -58,10 +58,15 @@ namespace ChatBridge
 		// 且 bash 的破坏面被 bwrap 挂载约束在：/mystorage 只读 + ts3ab-bot 可写。
 		// tool_search 用来把 MCP 工具装进 deferred toolbox：实测 --allowed-tools 里
 		// 只写通配（如 mcp_*）不放行任何 MCP 工具，必须逐个列名，再由 tool_search 装载。
-		private const string CoreTools = "read,ls,grep,load_skill,bash,tool_search";
-		// MCP 工具（/var/lib/ts3ab-codewhale/mcp.json 里那两台 server 的导出）。
+		// Web 是 codewhale 的内置联网工具（搜索 + 抓取），后端由
+		// /var/lib/ts3ab-codewhale/config.toml 的 [search] provider = "deepseek"
+		// 决定，即 DeepSeek Search / Fetch API；不再依赖外部搜索 MCP。
+		private const string CoreTools = "read,ls,grep,load_skill,bash,tool_search,Web";
+		// MCP 工具（/var/lib/ts3ab-codewhale/mcp.json 里启用的 server 导出）。
 		// 名单由 `CODEWHALE_HOME=/var/lib/ts3ab-codewhale codewhale mcp tools` 生成，
 		// 增删 server 或工具后要同步这里，否则模型看得到配置却调不动。
+		// heventure-search 已移除（包、入口脚本、境内补丁均已删除），
+		// 网络搜索改走内置 Web 工具 + DeepSeek Search / Fetch API。
 		private const string McpTools =
 			"mcp_daily-news_get-36kr-trending," +
 			"mcp_daily-news_get-9to5mac-news," +
@@ -92,9 +97,7 @@ namespace ChatBridge
 			"mcp_daily-news_get-weread-rank," +
 			"mcp_daily-news_get-xiaohongshu-trending," +
 			"mcp_daily-news_get-xueqiu-trending," +
-			"mcp_daily-news_get-zhihu-trending," +
-			"mcp_heventure-search_get_webpage_content," +
-			"mcp_heventure-search_web_search";
+			"mcp_daily-news_get-zhihu-trending";
 		private const string AllowedTools = CoreTools + "," + McpTools;
 		// MCP 工具要靠 tool_search 装进 deferred toolbox（软上限 8 个），
 		// 一次提问常要「搜工具 → 调工具 → 作答」，6 轮太紧。
@@ -202,7 +205,9 @@ namespace ChatBridge
 			"控制 bot 用 ts3ab-ctl：播放用 play/queue/pause/stop 等；" +
 			"查新闻/热榜时，先用 tool_search 搜到对应的 mcp_daily-news_* 工具再调用" +
 			"（知乎/微博/头条/澎湃/IT之家/36 氪/网易/B 站等），只装当次需要的那几个；" +
-			"要上网搜索或读网页正文用 mcp_heventure-search_web_search 与 _get_webpage_content。" +
+			"要上网搜索或读网页正文时用内置 Web 工具：搜索用 action=search，" +
+			"读网页用 action=fetch 并给它 URL；搜索语法支持 site:/lang:/after:/before:，用 - 前缀排除某个词。" +
+			"搜索没有匹配或抓取失败时就直说没取到，不要用常识补造。" +
 			"MCP 接口经常返回占位或空结果（如「数据获取中...」「Loading interface...」、" +
 			"只有一条标题的榜单），遇到就直说没取到，不要用常识补造条目或热度。" +
 			"需要给指定用户发私信时用 ts3ab-ctl send <目标> <内容>，" +

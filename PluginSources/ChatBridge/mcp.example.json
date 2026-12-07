@@ -13,15 +13,6 @@
       },
       "enabled": true,
       "required": false
-    },
-    "heventure-search": {
-      "command": "/var/lib/ts3ab-codewhale/mcp/venv/bin/heventure-search-mcp",
-      "args": [],
-      "env": {
-        "PYTHONPATH": "/var/lib/ts3ab-codewhale/mcp/patched"
-      },
-      "enabled": true,
-      "required": false
     }
   }
 }

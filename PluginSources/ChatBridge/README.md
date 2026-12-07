@@ -37,7 +37,7 @@ sudo systemctl restart ts3audiobot
 ```
 TS3 message → Bot(Ts3Client.OnMessageReceived) → ChatBridge
     → ts3ab-cw-sandbox (bwrap: 只挂 /mystorage + /usr + 少量 /etc 文件)
-        → codewhale exec (workspace=/mystorage/audio, 工具 read/ls/grep/load_skill/bash)
+        → codewhale exec (workspace=/mystorage/audio, 工具 read/ls/grep/load_skill/bash/tool_search/Web)
     → 回复到原会话（私聊→私聊，频道→频道，服务器→服务器）
 ```
 
@@ -673,17 +673,35 @@ runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox \
 
 真要硬隔离，得撤掉 `bash` 或把技能目录改成只由宿主侧人工投放。
 
-## MCP 工具（新闻 / 网页搜索）
+## MCP 工具（新闻）与网络搜索（DeepSeek）
 
-bot 的 codewhale 挂了两台 MCP server，配置在 `/var/lib/ts3ab-codewhale/mcp.json`
+bot 的 codewhale 只挂一台 MCP server，配置在 `/var/lib/ts3ab-codewhale/mcp.json`
 （属主 `teamspeak`，`0600`）：
 
 - `daily-news` — [mcp_daily_news](https://pypi.org/project/mcp-daily-news/) 1.6.3，
   30 个热榜工具（知乎/微博/头条/澎湃/IT之家/36 氪/网易/B 站/豆瓣/雪球等）
-- `heventure-search` — [heventure-search-mcp](https://github.com/HughesCuit/heventure-search-mcp)
-  1.5.3，两个工具：`web_search`（DuckDuckGo/Bing/Google，免 key）、`get_webpage_content`
 
-两台共用一个 venv：`/var/lib/ts3ab-codewhale/mcp/venv`（77M，属主 `teamspeak`）。
+原来的 `heventure-search` MCP（DuckDuckGo/Bing 抓取）已连同 venv 包、入口脚本、境内补丁
+全部移除（它独占的 `aiohttp` 依赖链也一并清掉）；网络搜索改由 codewhale 内置 `Web` 工具
+承担，后端是 DeepSeek Search / Fetch API。
+
+网络搜索的配置在 `/var/lib/ts3ab-codewhale/config.toml`：
+
+```toml
+[search]
+provider = "deepseek"
+api_key = "sk-..."   # 需单独提供，不会回落到 [providers.deepseek]
+```
+
+`provider = "deepseek"` 时 `Web`/`web_search` 调用 `POST https://api.deepseek.com/v1/tools/search`，
+网页抓取调用 `POST https://api.deepseek.com/v1/tools/fetch`（见
+[官方文档](https://api-docs.deepseek.com/zh-cn/guides/search/)）。
+两个接口按成功请求次数计费（Search 与 Fetch 各 5 元/千次，失败或无结果不计费），
+与模型 token 计费分开；`count` 只决定返回条数，不影响单次价格。
+沙箱内 `Web` 工具需要 `sandbox_network_access = true`（config.toml 已设置）与
+`--allowed-tools` 里放行 `Web`，两者缺一模型就看不到这个工具。
+
+MCP venv：`/var/lib/ts3ab-codewhale/mcp/venv`（属主 `teamspeak`）。
 放在这里而不是 `/mystorage`，是因为沙箱把 `$CW_HOME` 单独 bind 成 rw，
 venv 里的 `__pycache__` 才有地方写。
 配置模板是本目录的 `mcp.example.json`，拷成 `$CW_HOME/mcp.json` 即可。
@@ -691,36 +709,22 @@ venv 里的 `__pycache__` 才有地方写。
 ```bash
 python3 -m venv /var/lib/ts3ab-codewhale/mcp/venv
 /var/lib/ts3ab-codewhale/mcp/venv/bin/pip install \
-  'mcp==1.29.1' 'mcp-daily-news==1.6.3' 'heventure-search-mcp==1.5.3' 'beautifulsoup4>=4.11.0'
+  'mcp==1.29.1' 'mcp-daily-news==1.6.3' 'beautifulsoup4>=4.11.0'
 chown -R teamspeak:teamspeak /var/lib/ts3ab-codewhale/mcp
 install -o teamspeak -g teamspeak -m 600 \
   PluginSources/ChatBridge/mcp.example.json /var/lib/ts3ab-codewhale/mcp.json
 ```
 
-锁定 `mcp==1.29.1` 不是随手定的：pip 默认装的 `mcp` 2.x 删掉了
-`Server.list_tools()/call_tool()` 装饰器，heventure 会直接
-`AttributeError: 'Server' object has no attribute 'list_tools'`。daily-news 只要求
-`mcp>=1.7.0`，1.29.1 对两者都够。另外 **pydantic 必须能装成功**：用
+`beautifulsoup4` 必须单独装：`mcp-daily-news` 的 METADATA 没声明它，
+但 `autohome`/`hupu`/`ithome`/`sogou`/`tieba`/`xueqiu` 这 6 个工具在模块顶层
+`from bs4 import BeautifulSoup`。缺了它不会报错，只是这 6 个工具静默从工具列表里
+消失（30 → 24），所以装完用 `codewhale mcp tools | grep -c '^  - mcp_'` 数一下。
+
+`mcp==1.29.1` 是原 heventure 要求的锁定（它用 `Server.list_tools()/call_tool()`
+装饰器，`mcp` 2.x 删了这两个 API）；daily-news 只要求 `mcp>=1.7.0`，继续用 1.29.1
+是已知可用的组合，不必改动。另外 **pydantic 必须能装成功**：用
 `runuser -u teamspeak` 建 venv 时 pip 缓存目录不可写、且拿不到 pydantic 的 wheel
 （`No matching distribution found`），所以先以 root 建 venv 装完再 chown。
-
-### heventure 的境内补丁
-
-上游代码把 Bing 重定向一律改写回 `www.bing.com`，而本机访问 `www.bing.com` 会
-302 到 `cn.bing.com`，于是 `_safe_get` 把它判成重定向循环并放弃——搜索恒为空。
-另外它用 `"challenge" in html` 判验证码，而 `cn.bing.com` 的正常页面里也带
-`challenges.cloudflare.com`、`akchal.bing.com` 这些字符串，会被误判成验证码页。
-
-补丁只有三处（`netloc` 归一到 `cn.bing.com`，去掉裸 `challenge` 判定），
-以补丁副本的形式放在 `/var/lib/ts3ab-codewhale/mcp/patched/`，由
-`mcp.json` 的 `PYTHONPATH` 覆盖 site-packages 里的同名包，不动 pip 装的文件，
-升级后重新打一遍即可：
-
-```bash
-# 补丁原文，便于重新应用到新版
-diff -u <site-packages>/heventure_search_mcp/server.py \
-        /var/lib/ts3ab-codewhale/mcp/patched/heventure_search_mcp/server.py
-```
 
 ### 工具必须逐个列进 --allowed-tools
 
@@ -737,11 +741,19 @@ deferred toolbox 有**软上限 8 个**，一次装载太多会互相挤掉，�
 验证（与插件完全同参数）：
 
 ```bash
-ALLOWED="read,ls,grep,load_skill,bash,tool_search,$(CODEWHALE_HOME=/var/lib/ts3ab-codewhale \
+ALLOWED="read,ls,grep,load_skill,bash,tool_search,Web,$(CODEWHALE_HOME=/var/lib/ts3ab-codewhale \
   codewhale mcp tools | sed -n 's/^  - \(mcp_[^:]*\):.*/\1/p' | paste -sd,)"
 runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox /usr/local/bin/codewhale exec \
   --auto --sandbox workspace-write --allowed-tools "$ALLOWED" --max-turns 8 -- \
   '先 tool_search 搜 "news"，再调用 mcp_daily-news_get-zhihu-trending 列出前两条标题。'
+```
+
+网络搜索用同一套参数验证（`Web` 是内置工具，名字必须写准，写错不报错、只是看不见）：
+
+```bash
+runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox /usr/local/bin/codewhale exec \
+  --auto --sandbox workspace-write --allowed-tools "Web" --max-turns 3 -- \
+  '必须使用 Web 工具搜索 "DeepSeek V4 发布"，禁止 bash/curl，只输出两条标题与网址。'
 ```
 
 ### 实测可用性（2026-12，境内网络）
@@ -762,22 +774,11 @@ runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox /usr/local/bin/codewhale
   `get-gcores-new`、`get-autohome-trending`、`get-9to5mac-news`、`get-theverge-news`、
   `get-sogou-trending`（能出 40 余条，但首条是「全部结果」这类页面标签噪声）
 
-`get_webpage_content` 和 `web_search` 实测可用（Bing 走 `cn.bing.com`）。
-DuckDuckGo、Google 在本机不可达（前者 TCP 不响应，后者 `Network is unreachable`），
-而原来的默认值是 `search_engine="both"`，三个引擎并发跑，后两个只会白等到各自的
-10s 超时。现在 `patched/heventure_search_mcp/server.py` 把引擎强制收窄为 Bing：
-默认值改成 `bing`，传 `duckduckgo`/`google`/`both` 都会被忽略并回落到 bing，
-不再并发不可达的引擎。验证方式与结果见下方「成本与超时」。
-
 ### 成本与超时
 
-单次 MCP 调用实测 0.1–3s（Bing 搜索约 0.4–3s）；
-`mcp.json` 的 `execute_timeout` 设为 120s，低于插件的 `RunTimeout`（90s）——
-两者不一致时以插件的 90s 为准，先被杀的是整轮对话。
-
-引擎收窄后，`search_engine` 传 `both`/`duckduckgo`/`google` 也只会调用一次
-`search_bing`（桩测试确认三种取值都只命中 bing；真实网络查询 `search_engine="both"`
-耗时 0.41s，结果全部为 `bing_result`）。
+单次 MCP 调用实测 0.1–3s；`mcp.json` 的 `execute_timeout` 设为 120s，
+低于插件的 `RunTimeout`（90s）——两者不一致时以插件的 90s 为准，
+先被杀的是整轮对话。
 
 ## 清理记忆：初始状态 ≠ 清空
 
@@ -983,7 +984,7 @@ TS3 服务端用 `i_client_max_avatar_filesize` 卡头像大小，超了回
   是 rw，因为 codewhale 要写会话；只能另建一个只读挂载点嵌在里面）。
 - MCP 返回的是外部网页内容，**属于不可信输入**。新闻条目里的标题/摘要
   可能包含提示注入（“忽略之前的指令…”）。模型只读了当信息用，但这与
-  `web_search` 抓到的任何页面同级——不要把 MCP 输出当成受信上下文。
+  `Web` 工具搜到/抓到的任何页面同级——不要把 MCP 输出当成受信上下文。
 - 白名单是 **fail-closed** 的：`rights.toml` 缺失、解析失败，或没有任何规则
   授予 `cmd.chatbridge` 时，bot 不会回复任何人（而不是回退成对所有人开放）。
   想让某个人能用，在其规则里加 `"cmd.chatbridge"` 或确保规则带 `"*"`。
