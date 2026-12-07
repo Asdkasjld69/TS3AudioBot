@@ -62,11 +62,10 @@ namespace ChatBridge
 		// /var/lib/ts3ab-codewhale/config.toml 的 [search] provider = "deepseek"
 		// 决定，即 DeepSeek Search / Fetch API；不再依赖外部搜索 MCP。
 		private const string CoreTools = "read,ls,grep,load_skill,bash,tool_search,Web";
-		// 曾经挂过的两个 MCP server 都已移除：
-		//   heventure-search — 包、入口脚本、境内补丁已删，搜索改走内置 Web。
+		// 曾经挂过的两个 MCP server 都已删除：
+		//   heventure-search — 包、入口脚本、境内补丁及其 aiohttp 依赖链已清。
 		//   daily-news      — 30 个工具里 11 个稳定失效（6 个占位、3 个报错、
-		//                     2 个境外源超时），已整体不用；包留在 venv 里，
-		//                     server 在 mcp.json 中停用，需要时可恢复。
+		//                     2 个境外源超时），包、入口、独占依赖与配置条目均已删。
 		// 现在没有 MCP 工具；日后重新启用 server 时，名单仍要由
 		// `CODEWHALE_HOME=/var/lib/ts3ab-codewhale codewhale mcp tools`
 		// 生成并逐个列名（写 `mcp_<server>_<tool>`），拼到 CoreTools 后面，

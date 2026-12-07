@@ -683,10 +683,14 @@ bot 现在**不启用任何 MCP server**，联网能力只靠 codewhale 内置�
 - `heventure-search` — DuckDuckGo/Bing 抓取，**已彻底删除**（包、入口脚本、境内补丁、
   独占的 `aiohttp` 依赖链全部清掉）。
 - `daily-news` — [mcp_daily_news](https://pypi.org/project/mcp-daily-news/) 1.6.3，
-  30 个热榜工具。**已停用**：逐个实测有 11 个稳定失效（6 个占位、3 个报错、
+  30 个热榜工具。**已彻底删除**：逐个实测有 11 个稳定失效（6 个占位、3 个报错、
   2 个境外源超时），而这些坏工具会把异常文本当正常正文返回（`isError` 恒为
-  `False`），既骗模型又占 deferred toolbox 的 8 个名额。包与配置保留在
-  `/var/lib/ts3ab-codewhale/mcp/`，`mcp.json` 里 `enabled: false`，需要时可整块恢复。
+  `False`），既骗模型又占 deferred toolbox 的 8 个名额。包、入口脚本及其独占依赖
+  （`feedparser`/`lxml`/`beautifulsoup4`/`python-dateutil`）均已卸载，
+  `mcp.json` 里的条目也删了。
+
+两台都删完后，`/var/lib/ts3ab-codewhale/mcp.json` 的 `servers` 为空，
+`codewhale mcp list` 报告「没有配置任何 MCP server」。
 
 网络搜索的配置在 `/var/lib/ts3ab-codewhale/config.toml`：
 
@@ -705,20 +709,21 @@ api_key = "sk-..."   # 需单独提供，不会回落到 [providers.deepseek]
 `--allowed-tools` 里放行 `Web`，两者缺一模型就看不到这个工具。
 
 MCP venv 仍保留在 `/var/lib/ts3ab-codewhale/mcp/venv`（属主 `teamspeak`），
-只为回退 daily-news 时不用重装。放在这里而不是 `/mystorage`，是因为沙箱把
-`$CW_HOME` 单独 bind 成 rw，venv 里的 `__pycache__` 才有地方写。
-配置模板是本目录的 `mcp.example.json`，拷成 `$CW_HOME/mcp.json` 即可。
+现在只剩 `mcp` SDK 及其依赖链，没有任何 server 使用它。保留它只是为了回退时
+不用重新建 venv；不需要回退的话可以直接删掉整个 `mcp/` 目录。
+放在这里而不是 `/mystorage`，是因为沙箱把 `$CW_HOME` 单独 bind 成 rw，
+venv 里的 `__pycache__` 才有地方写。
+配置模板是本目录的 `mcp.example.json`（现在 `servers` 为空），
+拷成 `$CW_HOME/mcp.json` 即可。
 
-如果真要重新启用 daily-news，把 `mcp.json` 里 `enabled` 改回 `true`，
-并**同步把工具名加回 `AllowedTools`**（见下节）。重建 venv 的命令：
+如果要重新启用 daily-news，需要重装包、把 server 条目写回 `mcp.json`，
+并**同步把工具名加回 `AllowedTools`**（见下节）：
 
 ```bash
 python3 -m venv /var/lib/ts3ab-codewhale/mcp/venv
 /var/lib/ts3ab-codewhale/mcp/venv/bin/pip install \
   'mcp==1.29.1' 'mcp-daily-news==1.6.3' 'beautifulsoup4>=4.11.0'
 chown -R teamspeak:teamspeak /var/lib/ts3ab-codewhale/mcp
-install -o teamspeak -g teamspeak -m 600 \
-  PluginSources/ChatBridge/mcp.example.json /var/lib/ts3ab-codewhale/mcp.json
 ```
 
 `beautifulsoup4` 必须单独装：`mcp-daily-news` 的 METADATA 没声明它，
