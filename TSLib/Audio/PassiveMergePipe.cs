@@ -28,6 +28,8 @@ namespace TSLib.Audio
 		/// this never lags behind the last Add/Remove, so it is safe for "is anything else
 		/// still playing" decisions right after a change.</summary>
 		public int CountLive { get { lock (listLock) return producerList.Count; } }
+		/// <summary>Snapshot of the live producer list (does not lag behind the safe snapshot).</summary>
+		public IAudioPassiveProducer[] GetLiveProducers() { lock (listLock) return producerList.ToArray(); }
 		public bool IsReadOnly => false;
 
 		public void Add(IAudioPassiveProducer addProducer)

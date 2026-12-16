@@ -392,6 +392,36 @@ namespace TS3AudioBot.Audio
 
 		public void SetStall() => StallCheckPipe.SetStall();
 
+		/// <summary>True if any non-music (voice/announcement) producer is currently mixed in.</summary>
+		public bool HasTransientAudio()
+		{
+			foreach (var producer in MergePipe.GetLiveProducers())
+			{
+				if (!ReferenceEquals(producer, MusicVolume))
+					return true;
+			}
+			return false;
+		}
+
+		/// <summary>
+		/// Removes and disposes every non-music producer from the mix (voice tracks),
+		/// leaving the permanent music wrapper in place. Used when the bot has been alone
+		/// in its channel for too long and all audio should be stopped.
+		/// </summary>
+		public void StopTransientSources()
+		{
+			var producers = MergePipe.GetLiveProducers();
+			foreach (var producer in producers)
+			{
+				if (ReferenceEquals(producer, MusicVolume))
+					continue;
+				MergePipe.Remove(producer);
+				try { producer.Dispose(); } catch (Exception ex) { Log.Debug(ex, "Dispose transient producer failed"); }
+			}
+			if (MergePipe.CountLive <= 1)
+				TimePipe.Paused = true;
+		}
+
 		[Obsolete(AttributeStrings.UnderDevelopment)]
 		public void MixInStreamOnce(IPlayerSource producer)
 		{

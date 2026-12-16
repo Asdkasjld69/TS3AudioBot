@@ -41,6 +41,8 @@ namespace TS3AudioBot
 
 		private readonly ConfBot config;
 		private readonly TickWorker idleTickWorker;
+		private readonly TickWorker aloneStopTickWorker;
+		private DateTime aloneSinceUtc = DateTime.MinValue;
 
 		private bool isClosed;
 		internal BotInjector Injector { get; }
@@ -133,6 +135,9 @@ namespace TS3AudioBot
 			localization = Injector.GetModuleOrThrow<LocalizationManager>();
 
 			idleTickWorker = Scheduler.Invoke(() => Scheduler.CreateTimer(OnIdle, TimeSpan.MaxValue, false)).Result;
+			aloneStopTickWorker = Scheduler.Invoke(() => Scheduler.CreateTimer(OnAloneStopTick, TimeSpan.FromSeconds(15), false)).Result;
+			config.Audio.AloneStopDelay.Changed += (s, e) => Scheduler.Invoke(UpdateAloneStopWorker);
+			Scheduler.Invoke(UpdateAloneStopWorker).Wait();
 
 			player.OnSongEnd += playManager.SongStoppedEvent;
 			player.OnSongUpdated += (s, e) => playManager.Update(e);
@@ -215,6 +220,7 @@ namespace TS3AudioBot
 			Log.Info("Bot ({0}) disconnecting.", Id);
 
 			DisableIdleTickWorker();
+			aloneStopTickWorker.Disable();
 
 			Injector.GetModule<PluginManager>()?.StopPlugins(this);
 			Injector.GetModule<PlayManager>()?.Stop();
@@ -229,6 +235,7 @@ namespace TS3AudioBot
 		private async Task OnBotConnected(object? sender, EventArgs e)
 		{
 			EnableIdleTickWorker();
+			UpdateAloneStopWorker();
 
 			var badges = config.Connect.Badges.Value;
 			if (!string.IsNullOrEmpty(badges))
@@ -245,6 +252,8 @@ namespace TS3AudioBot
 		private async Task OnBotDisconnected(object? sender, DisconnectEventArgs e)
 		{
 			DisableIdleTickWorker();
+			aloneStopTickWorker.Disable();
+			aloneSinceUtc = DateTime.MinValue;
 
 			var onStop = config.Events.OnDisconnect.Value;
 			if (!string.IsNullOrEmpty(onStop))
@@ -649,6 +658,80 @@ namespace TS3AudioBot
 		#endregion
 
 		#region Event: Alone/Party
+
+		private void UpdateAloneStopWorker()
+		{
+			Scheduler.VerifyOwnThread();
+			if (config.Audio.AloneStopDelay.Value <= TimeSpan.Zero)
+			{
+				aloneStopTickWorker.Disable();
+				aloneSinceUtc = DateTime.MinValue;
+				return;
+			}
+			aloneStopTickWorker.Interval = TimeSpan.FromSeconds(15);
+			aloneStopTickWorker.Enable();
+		}
+
+		/// <summary>
+		/// Periodically checks whether the bot has been alone in its channel for longer than
+		/// <c>audio.alone_stop_delay</c>; if so, stops music and any voice tracks.
+		/// </summary>
+		private void OnAloneStopTick()
+		{
+			var delay = config.Audio.AloneStopDelay.Value;
+			if (delay <= TimeSpan.Zero)
+				return;
+
+			var self = ts3FullClient.Book.Self();
+			if (!ts3FullClient.Connected || self is null)
+			{
+				aloneSinceUtc = DateTime.MinValue;
+				return;
+			}
+
+			var hasOther = false;
+			foreach (var c in ts3FullClient.Book.Clients.Values)
+			{
+				if (c.Id == self.Id)
+					continue;
+				if (c.Channel != self.Channel)
+					continue;
+				if (c.ClientType == ClientType.Query)
+					continue;
+				hasOther = true;
+				break;
+			}
+			if (hasOther)
+			{
+				aloneSinceUtc = DateTime.MinValue;
+				return;
+			}
+
+			var now = DateTime.UtcNow;
+			if (aloneSinceUtc == DateTime.MinValue)
+			{
+				aloneSinceUtc = now;
+				return;
+			}
+			if (now - aloneSinceUtc < delay)
+				return;
+
+			if (playManager.IsPlaying || player.HasTransientAudio())
+			{
+				Log.Info("Bot has been alone for {0:0} minutes (limit {1}), stopping all audio.",
+					(now - aloneSinceUtc).TotalMinutes, delay);
+				try
+				{
+					player.StopTransientSources();
+					_ = playManager.Stop();
+				}
+				catch (Exception ex)
+				{
+					Log.Warn(ex, "Stopping audio after being alone failed.");
+				}
+			}
+			aloneSinceUtc = now;
+		}
 
 		private async Task OnAloneChanged(object? sender, AloneChanged e)
 		{
