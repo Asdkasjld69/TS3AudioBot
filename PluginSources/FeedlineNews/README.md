@@ -31,16 +31,32 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
   "CueSpeechDuckFactor": 0.25,
   "MaxQueue": 50,
   "MaxTitleChars": 200,
-  "CueIntro": "/mystorage/audio/Breaking_News_Brief_intro.mp3",
-  "CueLoop": "/mystorage/audio/Breaking_News_Brief_loop.mp3",
-  "CueOutro": "/mystorage/audio/Breaking_News_Brief_outro.mp3",
-  "CueIntroDelaySeconds": 13.0
+  "CueGroups": [
+    {
+      "Name": "day",
+      "Intro": "/mystorage/audio/Breaking News Brief_intro.mp3",
+      "Loop": "/mystorage/audio/Breaking_News_Brief_loop.mp3",
+      "Outro": "/mystorage/audio/Breaking_News_Brief_outro.mp3"
+    },
+    {
+      "Name": "night",
+      "Intro": "/mystorage/audio/Night_News_Brief_intro.mp3",
+      "Loop": "/mystorage/audio/Night_News_Brief_loop.mp3",
+      "Outro": "/mystorage/audio/Night_News_Brief_outro.mp3",
+      "StartTime": "21:00",
+      "EndTime": "06:00"
+    }
+  ],
+  "CueIntroDelaySeconds": 12.0
 }
 ```
 
-- 背景提示音：每次触发新闻播报时先播 `CueIntro`，`CueIntroDelaySeconds`（默认 13 秒）
-  后开始朗读第一条；朗读内容比片头长则随后接入 `CueLoop` 循环；最后一条朗读结束前约 0.5 秒
-  不等循环点，直接与 `CueOutro` 做 0.5 秒交叉淡入；若朗读在片头内就结束，则片头播完直接接片尾（不循环）。提示音用 ffmpeg
+- 背景提示音按组管理：`CueGroups` 里每组含 `Intro` / `Loop` / `Outro` 三首，可选 `StartTime` / `EndTime`
+  （北京时间 `HH:mm`，支持跨午夜）。每场播报开始时按当前北京时间选组：命中时间窗的组生效，
+  没有时间窗的组作为默认（白天）版本。当前默认：21:00–次日 06:00 用 `night` 组，其余时间用 `day` 组。
+- 每次触发新闻播报时先播片头，`CueIntroDelaySeconds`（默认 12 秒）后开始朗读第一条；
+  朗读内容比片头长则随后接入循环；最后一条朗读结束前约 0.5 秒不等循环点，直接与片尾做 0.5 秒
+  交叉淡入；若朗读在片头内就结束，则片头播完直接接片尾（不循环）。提示音用 ffmpeg
   预解码成 48kHz/16bit/立体声 PCM 缓存在内存，与音乐及 TTS 共享同一份 `TtsVolume` 音量，
   同样压低音乐；提示音文件缺失时仅记 WARN，朗读照常进行。
 
@@ -63,11 +79,12 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
   超出容量就丢掉排序最前（最旧）的条目，队内始终保留最新的一批；留下的条目仍按从旧到新朗读。
   丢弃的条目记 WARN，不阻塞 webhook 响应。
 - bot 当前不发送语音（`IVoiceTarget` 非 Active）、音乐被用户暂停、或 bot 当前所在频道里没有其他普通用户时跳过本条，避免覆盖用户意图或在无人频道空播。频道用户检查读 `Book.Clients`（排除自己和 ServerQuery 客户端），读取失败时保守跳过。这些检查在开启播报会话前执行，不符合时丢弃当前队列里的条目（逐条记 INFO）。
-- 播报以“会话”为单位：队列里出现新条目时开启一场播报会话（片头 → 13 秒后开始朗读 →
+- 播报以“会话”为单位：队列里出现新条目时开启一场播报会话（片头 → 12 秒后开始朗读 →
   循环 → 片尾），队列彻底清空后才收尾；会话期间新到的条目会按队列顺序追加到同一场播报里。
-- 播报期间音乐压低到 `DuckMusicFactor`，结束后与 ChatBridge 一样 0.5 秒淡入恢复。
+- 播报期间音乐压低到 `DuckMusicFactor`，压低与恢复都是 0.5 秒线性渐变（与 ChatBridge 同步）。
 - 人声朗读期间，背景提示音（片头/循环/片尾）同样压低到 `CueSpeechDuckFactor`（默认 0.25），
   否则提示音会盖过朗读；最后一条朗读结束时，随交叉淡入同步用 0.5 秒线性恢复到原音量。
+- 提示音的片头→循环、循环→片尾切换都做 0.5 秒交叉淡入衔接；循环自身的循环点保持无缝，不做过渡。
 - 识别 WAV 头估算时长；播报受 `audio 时长 + 30s` 超时保护，停用时立即杀进程清理临时文件。
 - 音源被外部移出混音（如 bot 独自过久 `StopTransientSources`）时，播报会话会在下一轮检查中止。
 

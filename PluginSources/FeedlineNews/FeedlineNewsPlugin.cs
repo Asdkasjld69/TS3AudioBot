@@ -50,6 +50,11 @@ namespace FeedlineNews
 		private const float DefaultDuckMusicFactor = 0.25f;
 		// 朗读人声期间背景提示音（片头/循环/片尾）的压低系数，避免盖过人声。
 		private const float DefaultCueSpeechDuckFactor = 0.25f;
+		// 夜间提示音生效时段（北京时间）：21:00 → 次日 06:00。
+		private const string DefaultNightStart = "21:00";
+		private const string DefaultNightEnd = "06:00";
+		// 北京时间固定 UTC+8（不随服务器时区/夏令时变化）。
+		private static readonly TimeSpan BeijingOffset = TimeSpan.FromHours(8);
 		// 最后一条人声结束前多久开始交叉淡入到片尾（秒）。
 		private const double OutroFadeLeadSeconds = 0.5;
 		// 背景提示音统一解码成 48kHz / 16bit / 立体声 PCM（帧对齐）。
@@ -94,12 +99,17 @@ namespace FeedlineNews
 		private readonly object volumeLock = new object();
 		private float cachedTtsVolume = 100f;
 
-		// 片头 / 循环 / 片尾提示音（预解码后的 PCM 缓存，整个插件生命周期只读共享）。
+		// 片头 / 循环 / 片尾提示音（按组预解码后的 PCM 缓存，整个插件生命周期只读共享）。
 		private readonly object cueLock = new object();
 		private bool cueReady;
-		private byte[]? cueIntroPcm;
-		private byte[]? cueLoopPcm;
-		private byte[]? cueOutroPcm;
+		private readonly Dictionary<string, CueSet> cueSets = new Dictionary<string, CueSet>(StringComparer.OrdinalIgnoreCase);
+
+		private sealed class CueSet
+		{
+			public byte[]? Intro;
+			public byte[]? Loop;
+			public byte[]? Outro;
+		}
 
 		public FeedlineNewsPlugin(Player player, PlayManager playManager, IVoiceTarget target, ConfRoot confRoot, TSLib.Full.Book.Connection book)
 		{
@@ -192,14 +202,42 @@ namespace FeedlineNews
 			public float CueSpeechDuckFactor { get; set; } = DefaultCueSpeechDuckFactor;
 			public int MaxQueue { get; set; } = 50;
 			public int MaxTitleChars { get; set; } = 200;
-			/// <summary>播报会话片头提示音。</summary>
-			public string CueIntro { get; set; } = "/mystorage/audio/Breaking_News_Brief_intro.mp3";
-			/// <summary>播报会话循环提示音。</summary>
-			public string CueLoop { get; set; } = "/mystorage/audio/Breaking_News_Brief_loop.mp3";
-			/// <summary>播报会话片尾提示音。</summary>
-			public string CueOutro { get; set; } = "/mystorage/audio/Breaking_News_Brief_outro.mp3";
+			/// <summary>提示音组：每组含片头/循环/片尾三首，可配生效时间窗（北京时间）。</summary>
+			public List<CueGroupSettings> CueGroups { get; set; } = CreateDefaultCueGroups();
 			/// <summary>片头开始播放后等待多少秒再开始朗读第一条新闻。</summary>
-			public double CueIntroDelaySeconds { get; set; } = 13.0;
+			public double CueIntroDelaySeconds { get; set; } = 12.0;
+
+			internal static List<CueGroupSettings> CreateDefaultCueGroups() => new List<CueGroupSettings>
+			{
+				new CueGroupSettings
+				{
+					Name = "day",
+					Intro = "/mystorage/audio/Breaking News Brief_intro.mp3",
+					Loop = "/mystorage/audio/Breaking_News_Brief_loop.mp3",
+					Outro = "/mystorage/audio/Breaking_News_Brief_outro.mp3",
+				},
+				new CueGroupSettings
+				{
+					Name = "night",
+					Intro = "/mystorage/audio/Night_News_Brief_intro.mp3",
+					Loop = "/mystorage/audio/Night_News_Brief_loop.mp3",
+					Outro = "/mystorage/audio/Night_News_Brief_outro.mp3",
+					StartTime = DefaultNightStart,
+					EndTime = DefaultNightEnd,
+				},
+			};
+		}
+
+		private sealed class CueGroupSettings
+		{
+			public string Name { get; set; } = string.Empty;
+			public string Intro { get; set; } = string.Empty;
+			public string Loop { get; set; } = string.Empty;
+			public string Outro { get; set; } = string.Empty;
+			/// <summary>生效开始时间（北京时间 HH:mm）；与 EndTime 都为空表示全天（作为默认组）。</summary>
+			public string StartTime { get; set; } = string.Empty;
+			/// <summary>生效结束时间（北京时间 HH:mm），可跨午夜（如 21:00 → 06:00）。</summary>
+			public string EndTime { get; set; } = string.Empty;
 		}
 
 		private void LoadSettings()
@@ -222,9 +260,27 @@ namespace FeedlineNews
 				if (loaded.CueSpeechDuckFactor > 0 && loaded.CueSpeechDuckFactor <= 1) settings.CueSpeechDuckFactor = loaded.CueSpeechDuckFactor;
 				if (loaded.MaxQueue >= 1) settings.MaxQueue = loaded.MaxQueue;
 				if (loaded.MaxTitleChars >= 20) settings.MaxTitleChars = loaded.MaxTitleChars;
-				if (!string.IsNullOrWhiteSpace(loaded.CueIntro)) settings.CueIntro = loaded.CueIntro.Trim();
-				if (!string.IsNullOrWhiteSpace(loaded.CueLoop)) settings.CueLoop = loaded.CueLoop.Trim();
-				if (!string.IsNullOrWhiteSpace(loaded.CueOutro)) settings.CueOutro = loaded.CueOutro.Trim();
+				if (loaded.CueGroups != null && loaded.CueGroups.Count > 0)
+				{
+					var groups = new List<CueGroupSettings>();
+					foreach (var g in loaded.CueGroups)
+					{
+						if (g == null) continue;
+						if (string.IsNullOrWhiteSpace(g.Intro) || string.IsNullOrWhiteSpace(g.Loop) || string.IsNullOrWhiteSpace(g.Outro))
+							continue;
+						groups.Add(new CueGroupSettings
+						{
+							Name = string.IsNullOrWhiteSpace(g.Name) ? groups.Count.ToString(CultureInfo.InvariantCulture) : g.Name.Trim(),
+							Intro = g.Intro.Trim(),
+							Loop = g.Loop.Trim(),
+							Outro = g.Outro.Trim(),
+							StartTime = (g.StartTime ?? string.Empty).Trim(),
+							EndTime = (g.EndTime ?? string.Empty).Trim(),
+						});
+					}
+					if (groups.Count > 0)
+						settings.CueGroups = groups;
+				}
 				if (loaded.CueIntroDelaySeconds >= 0 && loaded.CueIntroDelaySeconds <= 300)
 					settings.CueIntroDelaySeconds = loaded.CueIntroDelaySeconds;
 				Log.Info("FeedlineNews: 已载入设置 {0}", settingsFile);
@@ -709,14 +765,15 @@ namespace FeedlineNews
 			}
 
 			EnsureCuesLoaded();
+			var cueSet = SelectCueSet(DateTime.UtcNow);
 			byte[]? introPcm;
 			byte[]? loopPcm;
 			byte[]? outroPcm;
 			lock (cueLock)
 			{
-				introPcm = cueIntroPcm;
-				loopPcm = cueLoopPcm;
-				outroPcm = cueOutroPcm;
+				introPcm = cueSet?.Intro;
+				loopPcm = cueSet?.Loop;
+				outroPcm = cueSet?.Outro;
 			}
 
 			var voice = settings.Voice;
@@ -1361,21 +1418,90 @@ namespace FeedlineNews
 					if (cueReady)
 						return;
 				}
-				var intro = DecodeCue(settings.CueIntro, "片头");
-				var loop = DecodeCue(settings.CueLoop, "循环");
-				var outro = DecodeCue(settings.CueOutro, "片尾");
+				var loaded = new Dictionary<string, CueSet>(StringComparer.OrdinalIgnoreCase);
+				foreach (var group in settings.CueGroups)
+				{
+					var name = string.IsNullOrWhiteSpace(group.Name) ? "default" : group.Name;
+					var label = name + " ";
+					var set = new CueSet
+					{
+						Intro = DecodeCue(group.Intro, label + "片头"),
+						Loop = DecodeCue(group.Loop, label + "循环"),
+						Outro = DecodeCue(group.Outro, label + "片尾"),
+					};
+					loaded[name] = set;
+					Log.Info("FeedlineNews: 提示音组「{0}」已就绪（片头 {1}，循环 {2}，片尾 {3}）",
+						name,
+						set.Intro != null ? "已加载" : "缺失",
+						set.Loop != null ? "已加载" : "缺失",
+						set.Outro != null ? "已加载" : "缺失");
+				}
 				lock (cueLock)
 				{
-					cueIntroPcm = intro;
-					cueLoopPcm = loop;
-					cueOutroPcm = outro;
+					cueSets.Clear();
+					foreach (var kv in loaded)
+						cueSets[kv.Key] = kv.Value;
 					cueReady = true;
 				}
-				Log.Info("FeedlineNews: 背景提示音已就绪（片头 {0}，循环 {1}，片尾 {2}）",
-					intro != null ? "已加载" : "缺失",
-					loop != null ? "已加载" : "缺失",
-					outro != null ? "已加载" : "缺失");
 			}
+		}
+
+		/// <summary>按北京时间选出生效的提示音组；无法确定时退回第一组。</summary>
+		private CueSet? SelectCueSet(DateTime utcNow)
+		{
+			var groups = settings.CueGroups;
+			if (groups.Count == 0)
+				return null;
+			var beijing = DateTime.SpecifyKind(utcNow + BeijingOffset, DateTimeKind.Unspecified);
+			var nowTs = beijing.TimeOfDay;
+			foreach (var g in groups)
+			{
+				if (string.IsNullOrWhiteSpace(g.StartTime) || string.IsNullOrWhiteSpace(g.EndTime))
+					continue;
+				if (!TryParseClock(g.StartTime, out var start) || !TryParseClock(g.EndTime, out var end))
+					continue;
+				if (InWindow(nowTs, start, end))
+				{
+					lock (cueLock)
+						return cueSets.TryGetValue(string.IsNullOrWhiteSpace(g.Name) ? "default" : g.Name, out var set) ? set : null;
+				}
+			}
+			// 没有命中任何时间窗：使用第一个无时间窗（全天）的组，否则第一组。
+			foreach (var g in groups)
+			{
+				if (string.IsNullOrWhiteSpace(g.StartTime) && string.IsNullOrWhiteSpace(g.EndTime))
+				{
+					lock (cueLock)
+						return cueSets.TryGetValue(string.IsNullOrWhiteSpace(g.Name) ? "default" : g.Name, out var set) ? set : null;
+				}
+			}
+			var first = groups[0];
+			lock (cueLock)
+				return cueSets.TryGetValue(string.IsNullOrWhiteSpace(first.Name) ? "default" : first.Name, out var fallback) ? fallback : null;
+		}
+
+		private static bool TryParseClock(string text, out TimeSpan time)
+		{
+			time = default;
+			var parts = text.Split(':');
+			if (parts.Length != 2)
+				return false;
+			if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var h))
+				return false;
+			if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var m))
+				return false;
+			if (h < 0 || h > 23 || m < 0 || m > 59)
+				return false;
+			time = new TimeSpan(h, m, 0);
+			return true;
+		}
+
+		private static bool InWindow(TimeSpan now, TimeSpan start, TimeSpan end)
+		{
+			if (start <= end)
+				return now >= start && now < end;
+			// 跨午夜：end（如 06:00）之后到 start（如 21:00）之前属于白天。
+			return now >= start || now < end;
 		}
 
 		private readonly object cueLoadLock = new object();
@@ -1473,9 +1599,12 @@ namespace FeedlineNews
 			private byte[]? fadeFromPcm;
 			private bool fadeFromLoop;
 			private int fadeFromPos;
-			private int outroPos;
+			private byte[]? fadeToPcm;
+			private bool fadeToLoop;
+			private int fadeToPos;
 			private long xfadeRemaining;
 			private long xfadeTotal;
+			private Stage crossfadeNextStage;
 			private volatile bool disposed;
 
 			public CueSource(byte[]? intro, byte[]? loop, byte[]? outro, float gain, float speechDuckFactor)
@@ -1501,7 +1630,7 @@ namespace FeedlineNews
 			/// <summary>片头是否已播完（或根本没有片头）。</summary>
 			public bool IntroFinished
 			{
-				get { lock (sync) return intro == null || stage != Stage.Intro; }
+				get { lock (sync) return intro == null || (stage != Stage.Intro && !(stage == Stage.Crossfade && !fadeFromLoop)); }
 			}
 
 			public TaskCompletionSource<bool> Completion => completion;
@@ -1513,9 +1642,66 @@ namespace FeedlineNews
 			{
 				lock (sync)
 				{
-					if (stage == Stage.Outro || stage == Stage.Crossfade || stage == Stage.Done || outro == null)
+					if (outro == null || stage == Stage.Outro || stage == Stage.Done)
 						return;
+					if (stage == Stage.Crossfade)
+					{
+						// 正在淡入到别的段（如 loop）：记下请求，等到达该段后再淡入片尾。
+						if (crossfadeNextStage != Stage.Outro)
+							outroFadeRequested = true;
+						return;
+					}
 					outroFadeRequested = true;
+				}
+			}
+
+			/// <summary>
+			/// 从当前段（intro/loop）交叉淡入到目标段（loop/outro）。
+			/// 只在段切换时调用；loop 自身的循环点不经过这里。
+			/// </summary>
+			private void BeginCrossfade(Stage toStage, byte[] toPcm, bool toLoop)
+			{
+				fadeFromPcm = stage == Stage.Intro ? intro : loop;
+				fadeFromLoop = stage == Stage.Loop;
+				fadeFromPos = pos;
+				fadeToPcm = toPcm;
+				fadeToLoop = toLoop;
+				fadeToPos = 0;
+
+				// 淡出源不循环（intro）时，把过渡限制在源剩余音频内：
+				// 否则源先耗尽、淡入还没走完，会听到音量凹陷。若已到段尾则直接进目标段。
+				var total = SpeechUnduckFadeSamples;
+				if (fadeFromPcm != null && !fadeFromLoop)
+				{
+					var remShorts = Math.Max(0, (fadeFromPcm.Length - fadeFromPos) / 2);
+					if (remShorts < total)
+						total = remShorts;
+				}
+				if (total <= 0)
+				{
+					fadeFromPcm = null;
+					fadeToPcm = null;
+					pos = 0;
+					crossfadeNextStage = toStage;
+					stage = toStage;
+					if (stage == Stage.Done)
+						Complete();
+					return;
+				}
+
+				xfadeRemaining = total;
+				xfadeTotal = total;
+				crossfadeNextStage = toStage;
+				stage = Stage.Crossfade;
+				if (toStage == Stage.Outro)
+				{
+					// 进入片尾意味着朗读结束：与交叉淡入同步把提示音从压低音量线性恢复到原音量。
+					if (Math.Abs(speechGain - 1f) >= 1e-4f && (speechRampRemaining <= 0 || speechTarget < 1f))
+					{
+						speechTarget = 1f;
+						speechRampRemaining = SpeechUnduckFadeSamples;
+						speechRampStep = (1f - speechGain) / SpeechUnduckFadeSamples;
+					}
 				}
 			}
 
@@ -1598,32 +1784,52 @@ namespace FeedlineNews
 				{
 					if (outroFadeRequested)
 					{
-						outroFadeRequested = false;
 						if (stage == Stage.Intro || stage == Stage.Loop)
 						{
-							fadeFromPcm = stage == Stage.Intro ? intro : loop;
-							fadeFromLoop = stage == Stage.Loop;
-							fadeFromPos = pos;
-							outroPos = 0;
-							xfadeRemaining = SpeechUnduckFadeSamples;
-							xfadeTotal = SpeechUnduckFadeSamples;
-							stage = Stage.Crossfade;
-							// 与交叉淡入同步：提示音从朗读压低音量线性恢复到原音量。
-							if (Math.Abs(speechGain - 1f) >= 1e-4f && (speechRampRemaining <= 0 || speechTarget < 1f))
-							{
-								speechTarget = 1f;
-								speechRampRemaining = SpeechUnduckFadeSamples;
-								speechRampStep = (1f - speechGain) / SpeechUnduckFadeSamples;
-							}
+							outroFadeRequested = false;
+							if (outro != null)
+								BeginCrossfade(Stage.Outro, outro, false);
 						}
 						else if (stage == Stage.Waiting)
 						{
+							outroFadeRequested = false;
 							pos = 0;
-							outroPos = 0;
 							stage = outro != null ? Stage.Outro : Stage.Done;
 							if (stage == Stage.Done)
 								Complete();
 						}
+						else if (stage != Stage.Crossfade)
+						{
+							// Outro/Done：请求已无意义。
+							outroFadeRequested = false;
+						}
+						// 正在过渡（如 intro→loop）：保留请求，到达下一段后立即处理。
+					}
+					// intro 即将播完（剩余不超过一个过渡时长）时，提前与下一段交叉淡入，
+					// 让 intro 的尾音与 loop/outro 的开头真正重叠，而不是在结尾硬切。
+					if (stage == Stage.Intro && intro != null)
+					{
+						var remBytes = intro.Length - pos;
+						if (remBytes >= 0 && remBytes <= SpeechUnduckFadeSamples * 2)
+						{
+							if (speakingDone != 0)
+							{
+								if (outro != null)
+									BeginCrossfade(Stage.Outro, outro, false);
+							}
+							else if (loop != null)
+							{
+								BeginCrossfade(Stage.Loop, loop, true);
+							}
+						}
+					}
+					// loop 即将到达循环点且朗读已结束时，提前交叉淡入到片尾；
+					// loop 自身继续循环（未读完）则保持无缝，不加过渡。
+					if (stage == Stage.Loop && loop != null && speakingDone != 0 && outro != null)
+					{
+						var remBytes = loop.Length - pos;
+						if (remBytes >= 0 && remBytes <= SpeechUnduckFadeSamples * 2)
+							BeginCrossfade(Stage.Outro, outro, false);
 					}
 					while (true)
 					{
@@ -1658,13 +1864,17 @@ namespace FeedlineNews
 							var take = AlignTake(pcm.Length - pos, length);
 							if (take <= 0)
 							{
-								// 到达循环点：已读完则接片尾，否则从头开始下一轮循环。
+								// 到达循环点：已读完则交叉淡入接片尾，否则从头开始下一轮循环（无缝）。
 								if (speakingDone != 0)
 								{
+									if (outro != null)
+									{
+										BeginCrossfade(Stage.Outro, outro, false);
+										continue;
+									}
 									pos = 0;
-									stage = outro != null ? Stage.Outro : Stage.Done;
-									if (stage == Stage.Done)
-										Complete();
+									stage = Stage.Done;
+									Complete();
 								}
 								else
 								{
@@ -1695,13 +1905,15 @@ namespace FeedlineNews
 						case Stage.Crossfade:
 						{
 							var fromPcm = fadeFromPcm;
-							var toPcm = outro;
-							if (fromPcm == null || toPcm == null || xfadeRemaining <= 0)
+							var toPcm = fadeToPcm;
+							if (toPcm == null || xfadeRemaining <= 0)
 							{
+								var next = toPcm != null ? crossfadeNextStage : Stage.Done;
 								fadeFromPcm = null;
-								pos = outroPos;
-								outroPos = 0;
-								stage = toPcm != null ? Stage.Outro : Stage.Done;
+								fadeToPcm = null;
+								pos = fadeToPos;
+								fadeToPos = 0;
+								stage = next;
 								if (stage == Stage.Done)
 									Complete();
 								continue;
@@ -1712,9 +1924,10 @@ namespace FeedlineNews
 							if (n <= 0)
 							{
 								fadeFromPcm = null;
-								pos = outroPos;
-								outroPos = 0;
-								stage = Stage.Outro;
+								fadeToPcm = null;
+								pos = fadeToPos;
+								fadeToPos = 0;
+								stage = crossfadeNextStage;
 								continue;
 							}
 							var framesTotal = Math.Max(1L, xfadeTotal / 2);
@@ -1726,13 +1939,13 @@ namespace FeedlineNews
 								if (wTo > 1f) wTo = 1f;
 								var wFrom = 1f - wTo;
 								short fL = 0, fR = 0, tL = 0, tR = 0;
-								if (fadeFromPos + PcmFrameBytes <= fromPcm.Length)
+								if (fromPcm != null && fadeFromPos + PcmFrameBytes <= fromPcm.Length)
 								{
 									fL = ReadShort(fromPcm, fadeFromPos);
 									fR = ReadShort(fromPcm, fadeFromPos + 2);
 									fadeFromPos += PcmFrameBytes;
 								}
-								else if (fadeFromLoop)
+								else if (fadeFromLoop && fromPcm != null)
 								{
 									fadeFromPos = 0;
 									if (fromPcm.Length >= PcmFrameBytes)
@@ -1742,11 +1955,19 @@ namespace FeedlineNews
 										fadeFromPos = PcmFrameBytes;
 									}
 								}
-								if (outroPos + PcmFrameBytes <= toPcm.Length)
+								if (fadeToPos + PcmFrameBytes <= toPcm.Length)
 								{
-									tL = ReadShort(toPcm, outroPos);
-									tR = ReadShort(toPcm, outroPos + 2);
-									outroPos += PcmFrameBytes;
+									tL = ReadShort(toPcm, fadeToPos);
+									tR = ReadShort(toPcm, fadeToPos + 2);
+									fadeToPos += PcmFrameBytes;
+								}
+								else if (fadeToLoop && toPcm.Length >= PcmFrameBytes)
+								{
+									// 目标是循环段：淡入期间就到达循环点则从头继续。
+									fadeToPos = 0;
+									tL = ReadShort(toPcm, 0);
+									tR = ReadShort(toPcm, 2);
+									fadeToPos = PcmFrameBytes;
 								}
 								var mixedL = (int)Math.Round((fL * wFrom + tL * wTo) * (gain * speechGain));
 								var mixedR = (int)Math.Round((fR * wFrom + tR * wTo) * (gain * speechGain));
@@ -1768,18 +1989,23 @@ namespace FeedlineNews
 									}
 								}
 							}
+							// n 是 short 数（输出 buffer 按 short 对齐），消费统计与 Read 返回值都以字节计。
+							var nBytes = n * 2;
 							xfadeRemaining -= n;
-							consumed += n;
+							consumed += nBytes;
 							if (!fadeFromLoop)
-								Interlocked.Add(ref introConsumed, n);
+								Interlocked.Add(ref introConsumed, nBytes);
 							if (xfadeRemaining <= 0)
 							{
 								fadeFromPcm = null;
-								pos = outroPos;
-								outroPos = 0;
-								stage = Stage.Outro;
+								fadeToPcm = null;
+								pos = fadeToPos;
+								fadeToPos = 0;
+								stage = crossfadeNextStage;
+								if (stage == Stage.Done)
+									Complete();
 							}
-							return n;
+							return nBytes;
 						}
 						case Stage.Waiting:
 						{
