@@ -506,11 +506,16 @@ namespace FeedlineNews
 					title = NormalizeTitle(title);
 					if (title.Length == 0)
 						continue;
+					// feedlined 多源混排批次顶层 source 为「全部」，每个条目自带
+					// source_name / source_id；优先用条目自己的来源名。
+					var itemSource = it["source_name"]?.ToString();
+					if (string.IsNullOrWhiteSpace(itemSource))
+						itemSource = sourceName;
 					batch.Add(new Announcement
 					{
 						Title = title,
 						Lang = sourceLang,
-						SourceName = sourceName,
+						SourceName = itemSource!,
 						Ts = entry.Item1,
 					});
 				}
@@ -518,7 +523,7 @@ namespace FeedlineNews
 			}
 			if (queued > 0 || dropped > 0)
 				Log.Info("FeedlineNews: 收到 {0} 条新标题（来源 {1}），入队 {2} 条，丢弃 {3} 条",
-					received, sourceName, queued, dropped);
+					received, string.IsNullOrWhiteSpace(sourceName) ? "未知" : sourceName, queued, dropped);
 			return "{\"ok\":true,\"queued\":" + queued.ToString(CultureInfo.InvariantCulture)
 				+ ",\"dropped\":" + dropped.ToString(CultureInfo.InvariantCulture) + "}";
 		}

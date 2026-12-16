@@ -44,8 +44,10 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
 
 ## 行为
 
-- 只处理 `event=items.new`；同一批新条目按 `ts` 从旧到新（升序）入队，单消费者严格 FIFO 播报
-  （feedlined 在发 `items.new` 前已按 ts 升序排序，插件入队前再按 ts 稳定排序兜底）。
+- 只处理 `event=items.new`；feedlined 每轮轮询把全部未禁用信源的新条目混排成一批
+  （顶层 `source` 为 `{id:"all", name:"全部"}`，条目自带 `source_name`/`source_id`），
+  插件对批内条目按 `ts` 从旧到新（升序）稳定排序后入队，单消费者严格 FIFO 播报；
+  条目来源名优先取 item 的 `source_name`，缺失时回退顶层 `source.name`。
 - 队列满（默认 50）时保留**最新**的、丢弃**最旧**的：现有队列与新批合并后按 `ts` 从旧到新排序，
   超出容量就丢掉排序最前（最旧）的条目，队内始终保留最新的一批；留下的条目仍按从旧到新朗读。
   丢弃的条目记 WARN，不阻塞 webhook 响应。
