@@ -1,11 +1,11 @@
 // FeedlineNews — TS3AudioBot 插件
 //
 // 独立的“新闻语音轨道”：
-//   feedlined (HTTP webhook) -> 本插件队列 -> Piper 神经 TTS (/mystorage/tts) 合成
+//   feedlined (HTTP webhook) -> 本插件队列 -> DeepSeek TTS API 合成
 //   -> ffmpeg 转 48kHz/16bit/立体声 PCM -> 并入 Player.MergePipe 与音乐混音。
 //
 // 与 ChatBridge 的 DeepSeek TTS 轨道上下游一致：
-//   上游  本地多语言神经 TTS (Piper) + ffmpeg 转码；
+//   上游  DeepSeek TTS (/v1/tools/tts，24kHz/16bit/单声道 PCM) + ffmpeg 转码；
 //   下游  非阻塞 IAudioPassiveProducer 作为额外音源并入 MergePipe，
 //         用 Player.HoldTimePipeActive / HoldMusicDucked 共享持有计数；
 //   音量  每次播报前读取 ChatBridge.settings.json 的 TtsVolume
@@ -20,6 +20,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -45,6 +46,17 @@ namespace FeedlineNews
 		private const int ReadChunk = 64 * 1024;
 		// 与 ChatBridge.TtsSpeaker 相同的音乐压低系数，保持听感一致。
 		private const float DefaultDuckMusicFactor = 0.25f;
+
+		// ── DeepSeek TTS（与 ChatBridge 同一接口与凭据）──
+		private const string TtsEndpoint = "https://api.deepseek.com/v1/tools/tts";
+		private const string TtsDefaultVoice = "stella";
+		private const int TtsSampleRate = 24000;
+		private const int TtsMaxChars = 1000;
+		private static readonly TimeSpan TtsSynthesizeTimeout = TimeSpan.FromSeconds(45);
+		private static readonly string TtsSecretsFile =
+			Path.Combine("/var/lib/ts3ab-codewhale", "secrets", "secrets.json");
+		private static readonly HttpClient TtsHttp =
+			new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
 
 		private readonly Player player;
 		private readonly PlayManager playManager;
@@ -108,8 +120,8 @@ namespace FeedlineNews
 			};
 			workerThread.Start();
 
-			Log.Info("FeedlineNews 已启用：webhook {0}，TTS {1}，语速 {2}，队列上限 {3}",
-				settings.Listen + settings.Path, settings.EspeakPath, settings.Speed, settings.MaxQueue);
+			Log.Info("FeedlineNews 已启用：webhook {0}，TTS {1}（语音 {2}），队列上限 {3}",
+				settings.Listen + settings.Path, TtsEndpoint, settings.Voice, settings.MaxQueue);
 		}
 
 		public void Dispose()
@@ -149,9 +161,8 @@ namespace FeedlineNews
 			public string Path { get; set; } = "/feedline-hook";
 			/// <summary>webhook 鉴权 token；为空时尝试从 /etc/feedline/config.json 的 hook 头继承。</summary>
 			public string Token { get; set; } = string.Empty;
-			/// <summary>本地 Piper TTS 启动器。</summary>
-			public string EspeakPath { get; set; } = "/mystorage/tts/bin/tts-piper";
-			public int Speed { get; set; } = 165;
+			/// <summary>DeepSeek TTS 音色：stella（女声，默认）或 tide（男声）。</summary>
+			public string Voice { get; set; } = TtsDefaultVoice;
 			public float DuckMusicFactor { get; set; } = DefaultDuckMusicFactor;
 			public int MaxQueue { get; set; } = 50;
 			public int MaxTitleChars { get; set; } = 200;
@@ -169,8 +180,10 @@ namespace FeedlineNews
 				if (!string.IsNullOrWhiteSpace(loaded.Listen)) settings.Listen = loaded.Listen.Trim();
 				if (!string.IsNullOrWhiteSpace(loaded.Path)) settings.Path = loaded.Path.Trim();
 				if (loaded.Token != null) settings.Token = loaded.Token.Trim();
-				if (!string.IsNullOrWhiteSpace(loaded.EspeakPath)) settings.EspeakPath = loaded.EspeakPath.Trim();
-				if (loaded.Speed >= 80 && loaded.Speed <= 400) settings.Speed = loaded.Speed;
+				var voice = NormalizeVoice(loaded.Voice, out var voiceFellBack);
+				settings.Voice = voice;
+				if (voiceFellBack)
+					Log.Info("FeedlineNews: 未知音色「{0}」，降级为默认 {1}", loaded.Voice, TtsDefaultVoice);
 				if (loaded.DuckMusicFactor > 0 && loaded.DuckMusicFactor <= 1) settings.DuckMusicFactor = loaded.DuckMusicFactor;
 				if (loaded.MaxQueue >= 1) settings.MaxQueue = loaded.MaxQueue;
 				if (loaded.MaxTitleChars >= 20) settings.MaxTitleChars = loaded.MaxTitleChars;
@@ -650,9 +663,9 @@ namespace FeedlineNews
 				return;
 			}
 
-			var voice = VoiceFor(ann.Lang, ann.Title);
-			var wav = Path.Combine(Path.GetTempPath(),
-				"feedline-news-" + Guid.NewGuid().ToString("N") + ".wav");
+			var voice = settings.Voice;
+			var input = Path.Combine(Path.GetTempPath(),
+				"feedline-news-" + Guid.NewGuid().ToString("N") + ".tts");
 			Process? ffmpeg = null;
 			NewsSource? source = null;
 			var holder = new object();
@@ -660,7 +673,7 @@ namespace FeedlineNews
 			try
 			{
 				var t0 = DateTime.UtcNow;
-				if (!Synthesize(ann.Title, voice, wav, ct))
+				if (!Synthesize(ann.Title, voice, input, out var isWav, ct))
 				{
 					Log.Warn("FeedlineNews: TTS 合成失败，跳过 [{0}] {1}",
 						ann.SourceName, Short(ann.Title, 40));
@@ -668,7 +681,7 @@ namespace FeedlineNews
 				}
 				if (ct.IsCancellationRequested)
 					return;
-				var audioSeconds = WavDurationSeconds(wav);
+				var audioSeconds = AudioDurationSeconds(input, isWav);
 				if (audioSeconds <= 0)
 					audioSeconds = 3.0;
 
@@ -679,7 +692,7 @@ namespace FeedlineNews
 					return;
 				}
 
-				ffmpeg = StartFfmpeg(wav);
+				ffmpeg = StartFfmpeg(input, isWav);
 				var volume = ReadSharedTtsVolume();
 				var gain = AudioValues.HumanVolumeToFactor(volume);
 				var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -744,111 +757,165 @@ namespace FeedlineNews
 					try { if (!ffmpeg.HasExited) ffmpeg.Kill(); } catch { }
 					try { ffmpeg.Dispose(); } catch { }
 				}
-				try { if (File.Exists(wav)) File.Delete(wav); } catch { }
+				try { if (File.Exists(input)) File.Delete(input); } catch { }
 			}
 		}
 
-		// ── 语音选择与合成 ─────────────────────────────────────────────────
+		// ── 语音选择与合成（DeepSeek TTS） ─────────────────────────────────
 
 		/// <summary>
-		/// 按信源 lang 映射本地 TTS 语音代号：zh -> cmn、en -> en-us，
-		/// 其余语言代码（de/fr/es/ru/ko/it/pt…）原样交给 tts-piper 的模型映射。
-		/// lang 为空时按标题是否含 CJK 字符决定。
+		/// 音色名解析，与 ChatBridge 一致：stella（女声，默认）/ tide（男声），
+		/// 也接受 female/male/女/男 等别名；未知音色降级为默认音色。
 		/// </summary>
-		private static string VoiceFor(string? lang, string title)
+		private static string NormalizeVoice(string? voice, out bool fellBack)
 		{
-			var l = (lang ?? string.Empty).Trim().ToLowerInvariant();
-			if (l.Length > 0)
+			fellBack = false;
+			if (string.IsNullOrWhiteSpace(voice))
+				return TtsDefaultVoice;
+			switch (voice.Trim().ToLowerInvariant())
 			{
-				if (l == "zh" || l == "zh-cn" || l == "zh-hans" || l == "cmn" || l == "zh-cmn")
-					return "cmn";
-				if (l == "zh-tw" || l == "zh-hk" || l == "zh-hant" || l == "yue")
-					return "yue";
-				if (l == "en" || l == "en-us" || l == "en-gb")
-					return "en-us";
-				return l;
+			case "stella":
+			case "female":
+			case "女":
+			case "女声":
+				return "stella";
+			case "tide":
+			case "male":
+			case "男":
+			case "男声":
+				return "tide";
+			default:
+				fellBack = true;
+				return TtsDefaultVoice;
 			}
-			return HasCjk(title) ? "cmn" : "en-us";
 		}
 
-		private static bool HasCjk(string text)
+		private bool Synthesize(string text, string voice, string outputPath, out bool isWav, CancellationToken ct)
 		{
-			foreach (var c in text)
-			{
-				if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF))
-					return true;
-			}
-			return false;
-		}
-
-		private bool Synthesize(string text, string voice, string wavPath, CancellationToken ct)
-		{
-			if (RunEspeak(text, voice, wavPath, ct) && WavDurationSeconds(wavPath) > 0)
-				return true;
-			// 某些语言码没有对应模型：回退到按文本判断的默认语音再试一次。
-			var fallback = HasCjk(text) ? "cmn" : "en-us";
-			if (!voice.Equals(fallback, StringComparison.OrdinalIgnoreCase))
-			{
-				Log.Warn("FeedlineNews: TTS 语音 {0} 合成失败，回退 {1}", voice, fallback);
-				return RunEspeak(text, fallback, wavPath, ct) && WavDurationSeconds(wavPath) > 0;
-			}
-			return false;
-		}
-
-		private bool RunEspeak(string text, string voice, string wavPath, CancellationToken ct)
-		{
-			try { if (File.Exists(wavPath)) File.Delete(wavPath); } catch { }
-			var psi = new ProcessStartInfo
-			{
-				FileName = settings.EspeakPath,
-				RedirectStandardInput = true,
-				RedirectStandardOutput = true,
-				RedirectStandardError = true,
-				UseShellExecute = false,
-				CreateNoWindow = true,
-			};
-			psi.ArgumentList.Add("-v");
-			psi.ArgumentList.Add(voice);
-			psi.ArgumentList.Add("-s");
-			psi.ArgumentList.Add(settings.Speed.ToString(CultureInfo.InvariantCulture));
-			psi.ArgumentList.Add("--stdin");
-			psi.ArgumentList.Add("-w");
-			psi.ArgumentList.Add(wavPath);
-
-			using var proc = new Process { StartInfo = psi };
+			isWav = false;
+			try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { }
 			try
 			{
-				if (!proc.Start())
-					return false;
-				var bytes = Encoding.UTF8.GetBytes(text);
-				proc.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
-				proc.StandardInput.BaseStream.Flush();
-				proc.StandardInput.Close();
+				var key = ReadApiKey();
+				var body = text.Length > TtsMaxChars ? text.Substring(0, TtsMaxChars) : text;
+				var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
+				{
+					["text"] = body,
+					["voice_id"] = voice,
+					["format"] = "pcm",
+					["filter_markdown"] = true,
+				});
 
-				// 同步读 stderr，避免管道写满；同时 100ms 轮询以便停用时能及时杀掉进程。
-				var errTask = Task.Run(() => proc.StandardError.ReadToEnd());
-				var deadline = DateTime.UtcNow.AddSeconds(20);
-				while (!proc.WaitForExit(100))
+				using var synth = CancellationTokenSource.CreateLinkedTokenSource(ct);
+				synth.CancelAfter(TtsSynthesizeTimeout);
+				using var request = new HttpRequestMessage(HttpMethod.Post, TtsEndpoint);
+				request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + key);
+				request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+				using var response = TtsHttp
+					.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, synth.Token)
+					.ConfigureAwait(false).GetAwaiter().GetResult();
+
+				if (!response.IsSuccessStatusCode)
 				{
-					if (ct.IsCancellationRequested || DateTime.UtcNow >= deadline)
+					var detail = string.Empty;
+					try
 					{
-						try { if (!proc.HasExited) proc.Kill(); } catch { }
-						return false;
+						detail = response.Content.ReadAsStringAsync()
+							.ConfigureAwait(false).GetAwaiter().GetResult();
 					}
-				}
-				var err = string.Empty;
-				try { err = errTask.Result; } catch { }
-				if (proc.ExitCode != 0)
-				{
-					Log.Debug("FeedlineNews: TTS 退出码 {0}：{1}", proc.ExitCode, Short(err, 200));
+					catch { }
+					Log.Warn("FeedlineNews: TTS 合成失败（HTTP {0}）：{1}",
+						(int)response.StatusCode, Short(detail, 200));
 					return false;
 				}
+
+				var mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
+				var bytes = response.Content.ReadAsByteArrayAsync()
+					.ConfigureAwait(false).GetAwaiter().GetResult();
+				var expectedLength = response.Content.Headers.ContentLength;
+				if (bytes.Length == 0)
+				{
+					Log.Warn("FeedlineNews: TTS 没有返回音频");
+					return false;
+				}
+				if (expectedLength.HasValue && expectedLength.Value != bytes.Length)
+				{
+					Log.Warn("FeedlineNews: TTS 音频被中途截断（{0}/{1} 字节）",
+						bytes.Length, expectedLength.Value);
+					return false;
+				}
+
+				isWav = mediaType.IndexOf("wav", StringComparison.OrdinalIgnoreCase) >= 0
+					|| (bytes.Length > 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F');
+				File.WriteAllBytes(outputPath, bytes);
 				return true;
+			}
+			catch (OperationCanceledException) when (ct.IsCancellationRequested)
+			{
+				Log.Info("FeedlineNews: TTS 合成已取消");
+				return false;
+			}
+			catch (OperationCanceledException)
+			{
+				Log.Warn("FeedlineNews: TTS 合成超时（>{0:0}s）", TtsSynthesizeTimeout.TotalSeconds);
+				return false;
 			}
 			catch (Exception ex)
 			{
-				Log.Warn(ex, "FeedlineNews: 启动本地 TTS 失败（{0}）", settings.EspeakPath);
+				Log.Warn(ex, "FeedlineNews: DeepSeek TTS 合成失败");
 				return false;
+			}
+		}
+
+		private static string ReadApiKey()
+		{
+			var env = Environment.GetEnvironmentVariable("DEEPSEEK_API_KEY");
+			if (!string.IsNullOrWhiteSpace(env))
+				return env.Trim();
+
+			try
+			{
+				if (File.Exists(TtsSecretsFile))
+				{
+					var secrets = JsonConvert.DeserializeObject<TtsSecrets>(File.ReadAllText(TtsSecretsFile));
+					if (secrets?.Entries != null
+						&& secrets.Entries.TryGetValue("deepseek", out var stored)
+						&& !string.IsNullOrWhiteSpace(stored))
+						return stored.Trim();
+				}
+			}
+			catch (Exception ex)
+			{
+				Log.Warn(ex, "FeedlineNews: 读取 TTS 凭据失败（{0}）", TtsSecretsFile);
+			}
+
+			throw new InvalidOperationException(
+				"找不到 DeepSeek API key（设置 DEEPSEEK_API_KEY，或写入 " + TtsSecretsFile + "）。");
+		}
+
+		private sealed class TtsSecrets
+		{
+			[JsonProperty("entries")] public Dictionary<string, string>? Entries { get; set; }
+		}
+
+		/// <summary>按返回内容估算音频时长：WAV 读头，裸 PCM 按 24kHz/16bit/单声道换算。</summary>
+		private static double AudioDurationSeconds(string path, bool isWav)
+		{
+			if (isWav)
+			{
+				var duration = WavDurationSeconds(path);
+				if (duration > 0)
+					return duration;
+			}
+			try
+			{
+				if (!File.Exists(path))
+					return 0;
+				return new FileInfo(path).Length / (double)(TtsSampleRate * 2);
+			}
+			catch
+			{
+				return 0;
 			}
 		}
 
@@ -884,7 +951,7 @@ namespace FeedlineNews
 
 		// ── ffmpeg 转码（与 ChatBridge TtsSpeaker 同一管道） ────────────────
 
-		private Process StartFfmpeg(string inputPath)
+		private Process StartFfmpeg(string inputPath, bool isWav)
 		{
 			var psi = new ProcessStartInfo
 			{
@@ -897,6 +964,17 @@ namespace FeedlineNews
 			psi.ArgumentList.Add("-hide_banner");
 			psi.ArgumentList.Add("-loglevel");
 			psi.ArgumentList.Add("error");
+			// DeepSeek TTS 的 pcm 是 24kHz/16bit/单声道裸流，没有容器头；
+			// 若服务返回的是 wav（自带文件头），则让 ffmpeg 自己探测。
+			if (!isWav)
+			{
+				psi.ArgumentList.Add("-f");
+				psi.ArgumentList.Add("s16le");
+				psi.ArgumentList.Add("-ar");
+				psi.ArgumentList.Add(TtsSampleRate.ToString(CultureInfo.InvariantCulture));
+				psi.ArgumentList.Add("-ac");
+				psi.ArgumentList.Add("1");
+			}
 			psi.ArgumentList.Add("-i");
 			psi.ArgumentList.Add(inputPath);
 			foreach (var arg in new[] { "-ac", "2", "-ar", "48000", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1" })

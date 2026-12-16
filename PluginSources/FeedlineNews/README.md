@@ -1,13 +1,13 @@
 # FeedlineNews — TS3AudioBot 新闻语音轨道
 
-独立的“新闻音频轨”：接收 feedline 的出站 webhook，把新条目标题按入队顺序用本地
-多语言神经 TTS（Piper，部署在 `/mystorage/tts`）朗读，并并入现有混音管线。
+独立的“新闻音频轨”：接收 feedline 的出站 webhook，把新条目标题按入队顺序用
+DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读，并并入现有混音管线。
 
 ## 上下游与现有 TTS 轨一致
 
 | 阶段 | ChatBridge TTS 轨 | FeedlineNews 新闻轨 |
 | --- | --- | --- |
-| 上游合成 | DeepSeek `/v1/tools/tts` → PCM | `/mystorage/tts/bin/tts-piper`（Piper 神经 TTS）→ WAV |
+| 上游合成 | DeepSeek `/v1/tools/tts` → PCM | 同一个 DeepSeek `/v1/tools/tts` → PCM |
 | 转码 | ffmpeg → 48kHz / 16bit / 立体声 s16le | ffmpeg → 同样参数 |
 | 音源 | 非阻塞 `TtsSource`（后台预读环队，Read 空则返回 0） | 同构 `NewsSource` |
 | 下游 | `Player.MergePipe` 与音乐逐样本混音 → TimePipe → EncoderPipe → 目标 | 同一条链 |
@@ -26,8 +26,7 @@
   "Listen": "127.0.0.1:9000",
   "Path": "/feedline-hook",
   "Token": "",
-  "EspeakPath": "/mystorage/tts/bin/tts-piper",
-  "Speed": 165,
+  "Voice": "stella",
   "DuckMusicFactor": 0.25,
   "MaxQueue": 50,
   "MaxTitleChars": 200
@@ -36,11 +35,12 @@
 
 - `Token` 为空时，自动从 `/etc/feedline/config.json` 里指向本监听地址的 hook
   的 `X-Bot-Token` 请求头继承 token。
-- `EspeakPath` 指向 `/mystorage/tts/bin/tts-piper`（Piper 神经 TTS，venv 与模型都在
-  `/mystorage/tts` 内自包含运行）；字段名沿用旧名（历史兼容）。
-- 语音选择按 `source.lang`：`zh` → `cmn`（zh_CN-chaowen-medium），`en` → `en-us`
-  （en_US-lessac-medium），其余语言码（de/fr/es/ru/ko/it/pt/en-gb…）由 `tts-piper`
-  映射到对应 Piper 模型；未知语言合成失败时回退到按标题 CJK 判断的默认语音。
+- `Voice` 为 DeepSeek TTS 音色：`stella`（女声，默认）或 `tide`（男声），也接受
+  female/male/女/男 别名；未知音色降级为默认音色。不再使用本地模型，旧的
+  `EspeakPath` / `Speed` 字段被忽略。
+- API key 解析与 ChatBridge 相同：优先环境变量 `DEEPSEEK_API_KEY`，否则读
+  `/var/lib/ts3ab-codewhale/secrets/secrets.json` 的 `entries.deepseek`
+  （codewhale 凭据文件，bot 用户可读）。
 
 ## 行为
 
@@ -62,17 +62,5 @@ install -o teamspeak -g teamspeak -m 644 PluginSources/FeedlineNews/FeedlineNews
 systemctl restart ts3audiobot.service
 ```
 
-本地 TTS（Piper）部署在 `/mystorage/tts`：
-
-```
-/mystorage/tts/bin/tts-piper        启动器（走 Piper venv）
-/mystorage/tts/venv/                piper-tts 1.9.1 + onnxruntime 1.20.1
-/mystorage/tts/models/              Piper 语音模型（zh_CN-chaowen、en_US-lessac/ryan、
-                                    en_GB-alba、de、fr、es、ru、ko、it、pt）
-```
-
-验证：
-
-```bash
-printf 'IT之家：OpenAI 发布新模型' | /mystorage/tts/bin/tts-piper -v cmn -s 165 --stdin -w /tmp/t.wav
-```
+合成走 DeepSeek API（`https://api.deepseek.com/v1/tools/tts`），不再需要本地 TTS
+模型或 `/mystorage/tts`。旧本地的 moss / piper 文件已清理。
