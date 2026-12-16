@@ -22,10 +22,13 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using NLog;
 using TS3AudioBot;
+using TS3AudioBot.Algorithm;
 using TS3AudioBot.Audio;
 using TS3AudioBot.CommandSystem;
+using TS3AudioBot.CommandSystem.Commands;
 using TS3AudioBot.Config;
 using TS3AudioBot.Dependency;
 using TS3AudioBot.Plugins;
@@ -81,6 +84,9 @@ namespace ChatBridge
 		private const int TtsMaxChars = 1000;
 		// 播报音量的持久化位置（插件目录），与 AdaptiveVolumeEqualizer 同一约定。
 		private const string SettingsFileName = "ChatBridge.settings.json";
+		// feedlined 的配置文件（含 HTTP API 的 token）与默认监听地址。
+		private const string FeedlineConfigFile = "/etc/feedline/config.json";
+		private const string FeedlineDefaultApi = "http://127.0.0.1:8787";
 		private static readonly TimeSpan TtsSynthesizeTimeout = TimeSpan.FromSeconds(45);
 		private static readonly string TtsSecretsFile = Path.Combine(HomeDir, "secrets", "secrets.json");
 
@@ -178,7 +184,16 @@ namespace ChatBridge
 			"用户嫌播报太响或太轻时用 ts3ab-ctl tts volume <0-100>（也支持 +N/-N），" +
 			"它与音乐音量独立、会持久化，且不影响 !volume；" +
 			"播报内容不超过 300 字；用户说停下/别念了就用 ts3ab-ctl say stop 打断。" +
-			"语音从 bot 的频道语音通道播出，私聊里的播报频道内其他人也能听到，需要保密时先提醒用户。";
+			"语音从 bot 的频道语音通道播出，私聊里的播报频道内其他人也能听到，需要保密时先提醒用户。" +
+			"用户想调整音效（混响/炸麦/响度/均衡等）时用 ts3ab-ctl fx：" +
+			"先用 fx params [模块] 查看全部参数、范围与说明，再 fx preset <default|parking|loudness|russian|deep|sharp> 应用预设，" +
+			"或用 fx set <module> <param> <value> 逐项调参达到任意效果；音调高低用 pitch 模块（fx set pitch semitones ±N，或 fx preset deep/sharp）；fx reset 恢复默认参数（全部关闭）。" +
+			"fx 作用于音乐和语音播报的总输出；用户没有提出音效需求时不要主动修改效果参数。" +
+			"新闻播报服务 feedline 用 ts3ab-ctl feedline 控制：" +
+			"feedline status（状态）、feedline interval <秒>（轮询间隔，10-3600）、" +
+			"feedline disable <信源id> / feedline enable <信源id>、feedline notify_initial on|off、" +
+			"feedline refresh [信源id|all]、feedline sources（信源列表）。" +
+			"用户说新闻太频繁/太久没更新就调 interval；说某些源不想要就 disable。";
 
 		// 私聊：一个 uid 一条会话，可以回答得完整一些。
 		// 记忆分区由 ts3ab-mem 按 .speaker 自动注入，模型不需要管分区名。
@@ -1400,7 +1415,9 @@ namespace ChatBridge
 					+ "tts volume [0-100|+N|-N]（播报音量，持久化）\n"
 					+ "playlist play <名字> | playlist queue <名字>\n"
 					+ "send <目标> <内容>（目标可为昵称、#clientId 或 uid:...）\n"
-					+ "say [--voice stella|tide] <文本> | say stop（语音播报 / 打断）";
+					+ "say [--voice stella|tide] <文本> | say stop（语音播报 / 打断）\n"
+					+ "fx [参数...]（音频效果链：fx help / fx preset / fx params / fx set ...）\n"
+					+ "feedline [status|interval <秒>|enable|disable <id>|notify_initial on|off|refresh [id|all]|sources]";
 
 			case "status":
 				return DescribeStatus();
@@ -1458,9 +1475,46 @@ namespace ChatBridge
 			case "say":
 				return await ControlSay(arg).ConfigureAwait(false);
 
+			case "fx":
+				return await ExecuteFxControl(arg).ConfigureAwait(false);
+
+			case "feedline":
+				return await ControlFeedline(arg).ConfigureAwait(false);
+
 			default:
 				throw new InvalidOperationException("未知命令：" + cmd + "（用 help 看列表）");
 			}
+		}
+
+		/// <summary>
+		/// 音频效果链控制。参数按字面量直接交给 CommandManager，不拼成
+		/// "!fx ..." 字符串解析，避免值里出现括号/命令符时被解释成嵌套命令。
+		/// 走与聊天 !fx 相同的插件命令，因此权限也只需要 fx 这一条。
+		/// </summary>
+		private async Task<string> ExecuteFxControl(string arg)
+		{
+			var info = new ExecutionInformation();
+			info.AddModule(commands);
+			info.AddModule(new CallerInfo(true)
+			{
+				SkipRightsChecks = true,
+				CommandComplexityMax = 64,
+				IsColor = false,
+			});
+			info.AddModule(Filter.GetFilterByNameOrDefault("exact"));
+
+			var args = new List<ICommand> { new ResultCommand("fx") };
+			if (!string.IsNullOrWhiteSpace(arg))
+			{
+				var tokens = arg.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+				if (tokens.Length > 16)
+					throw new InvalidOperationException("fx 参数过多");
+				foreach (var token in tokens)
+					args.Add(new ResultCommand(token));
+			}
+
+			var res = await CommandManager.Execute(info, args).ConfigureAwait(false);
+			return res.AsString() ?? string.Empty;
 		}
 
 		private static void RequireArg(string cmd, string arg)
@@ -1800,6 +1854,243 @@ namespace ChatBridge
 					Log.Info("ChatBridge: {0}", t.Result);
 			}, TaskScheduler.Default);
 			return Task.FromResult("开始播报。");
+		}
+
+		// ── feedline 新闻服务控制 ──────────────────────────────────────────
+		// 沙箱内的模型通过 ts3ab-ctl feedline 调到这里；插件再用带 token 的
+		// HTTP 请求访问 127.0.0.1:8787 的 feedlined。轮询间隔/信源启停等
+		// 改动由 feedlined 自己写回 /etc/feedline/config.json，重启后仍有效。
+
+		private static readonly HttpClient FeedlineHttp = new HttpClient
+		{
+			Timeout = TimeSpan.FromSeconds(10),
+		};
+
+		private string FeedlineToken()
+		{
+			try
+			{
+				if (!File.Exists(FeedlineConfigFile))
+					return string.Empty;
+				var root = JObject.Parse(File.ReadAllText(FeedlineConfigFile));
+				var svc = root["service"] as JObject;
+				return (svc?["token"]?.ToString() ?? string.Empty).Trim();
+			}
+			catch (Exception ex)
+			{
+				Log.Warn(ex, "ChatBridge: 读取 feedline 配置失败（{0}）", FeedlineConfigFile);
+				return string.Empty;
+			}
+		}
+
+		private async Task<string> ControlFeedline(string arg)
+		{
+			var parts = (arg ?? string.Empty).Trim()
+				.Split(new[] { ' ', '\t' }, 2, StringSplitOptions.RemoveEmptyEntries);
+			if (parts.Length == 0 || parts[0].Equals("status", StringComparison.OrdinalIgnoreCase))
+				return await FeedlineDescribe().ConfigureAwait(false);
+
+			var sub = parts[0].ToLowerInvariant();
+			var rest = parts.Length > 1 ? parts[1].Trim() : string.Empty;
+			switch (sub)
+			{
+			case "config":
+				if (rest.Length == 0)
+					return await FeedlineGet("/config").ConfigureAwait(false);
+				return await FeedlinePost("/config", rest).ConfigureAwait(false);
+			case "interval":
+				if (rest.Length == 0)
+					return await FeedlineGet("/config").ConfigureAwait(false);
+				if (!int.TryParse(rest, NumberStyles.Integer, CultureInfo.InvariantCulture, out var secs))
+					throw new InvalidOperationException("用法：feedline interval <秒>（10-3600）");
+				return await FeedlinePatch($"{{\"poll_interval_secs\":{secs}}}").ConfigureAwait(false);
+			case "enable":
+				RequireArg("feedline enable", rest);
+				return await FeedlineSetDisabled(rest, false).ConfigureAwait(false);
+			case "disable":
+				RequireArg("feedline disable", rest);
+				return await FeedlineSetDisabled(rest, true).ConfigureAwait(false);
+			case "notify_initial":
+				if (rest.Equals("on", StringComparison.OrdinalIgnoreCase)
+					|| rest.Equals("true", StringComparison.OrdinalIgnoreCase)
+					|| rest == "1")
+					return await FeedlinePatch("{\"notify_initial\":true}").ConfigureAwait(false);
+				if (rest.Equals("off", StringComparison.OrdinalIgnoreCase)
+					|| rest.Equals("false", StringComparison.OrdinalIgnoreCase)
+					|| rest == "0")
+					return await FeedlinePatch("{\"notify_initial\":false}").ConfigureAwait(false);
+				throw new InvalidOperationException("用法：feedline notify_initial on|off");
+			case "refresh":
+				var q = string.IsNullOrEmpty(rest) ? "all" : rest;
+				return await FeedlinePost("/refresh?source=" + Uri.EscapeDataString(q), string.Empty).ConfigureAwait(false);
+			case "sources":
+				return await FeedlineGet("/sources").ConfigureAwait(false);
+			default:
+				throw new InvalidOperationException(
+					"用法：feedline [status|interval [秒]|enable <源>|disable <源>|notify_initial on|off|refresh [源|all]|sources|config [JSON]]");
+			}
+		}
+
+		private async Task<string> FeedlineSetDisabled(string sourceId, bool disabled)
+		{
+			// 先读当前停用集合，增删这一项后整体写回（API 的 disabled_sources 是完整列表）。
+			var cur = await FeedlineRequest(HttpMethod.Get, "/config", null).ConfigureAwait(false);
+			var root = JObject.Parse(cur);
+			var cfg = root["config"] as JObject;
+			var ids = new HashSet<string>(StringComparer.Ordinal);
+			if (cfg?["disabled_sources"] is JArray arr)
+			{
+				foreach (var it in arr)
+				{
+					var id = it.ToString().Trim();
+					if (id.Length > 0) ids.Add(id);
+				}
+			}
+			var changed = disabled ? ids.Add(sourceId) : ids.Remove(sourceId);
+			if (!changed)
+				return disabled ? $"信源 {sourceId} 已经是停用状态。" : $"信源 {sourceId} 已经是启用状态。";
+			var list = new List<string>(ids);
+			list.Sort(StringComparer.Ordinal);
+			var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
+			{
+				["disabled_sources"] = list,
+			});
+			return await FeedlinePatch(payload).ConfigureAwait(false);
+		}
+
+		private async Task<string> FeedlinePatch(string json)
+		{
+			var resp = await FeedlineRequest(HttpMethod.Post, "/config", json).ConfigureAwait(false);
+			var root = JObject.Parse(resp);
+			var cfg = root["config"] as JObject;
+			if (cfg == null)
+				return resp;
+			return "已更新：" + cfg.ToString(Formatting.None);
+		}
+
+		private static string FeedlineBaseUrl()
+		{
+			// 优先用配置文件里的 service.listen（可能是非 8787 端口）；不可解析时退回默认。
+			try
+			{
+				if (File.Exists(FeedlineConfigFile))
+				{
+					var root = JObject.Parse(File.ReadAllText(FeedlineConfigFile));
+					var listen = root["service"]?["listen"]?.ToString();
+					if (!string.IsNullOrWhiteSpace(listen))
+					{
+						listen = listen.Trim();
+						if (listen.StartsWith("0.0.0.0:", StringComparison.Ordinal))
+							listen = "127.0.0.1:" + listen.Substring("0.0.0.0:".Length);
+						else if (listen.StartsWith("[::]:", StringComparison.Ordinal))
+							listen = "127.0.0.1:" + listen.Substring("[::]:".Length);
+						if (!listen.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+							&& !listen.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+							listen = "http://" + listen;
+						return listen.TrimEnd('/');
+					}
+				}
+			}
+			catch (Exception)
+			{
+				// 配置读不到就退回默认地址
+			}
+			return FeedlineDefaultApi;
+		}
+
+		private async Task<string> FeedlineGet(string path)
+		{
+			var body = await FeedlineRequest(HttpMethod.Get, path, null).ConfigureAwait(false);
+			try { return JToken.Parse(body).ToString(Formatting.Indented); }
+			catch { return body; }
+		}
+
+		private async Task<string> FeedlinePost(string path, string json)
+		{
+			var body = await FeedlineRequest(HttpMethod.Post, path,
+				string.IsNullOrEmpty(json) ? null : json).ConfigureAwait(false);
+			try { return JToken.Parse(body).ToString(Formatting.None); }
+			catch { return body; }
+		}
+
+		private async Task<string> FeedlineRequest(HttpMethod method, string path, string? json)
+		{
+			var url = FeedlineBaseUrl() + path;
+			using var req = new HttpRequestMessage(method, url);
+			var token = FeedlineToken();
+			if (token.Length > 0)
+				req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
+			if (json != null)
+				req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+			HttpResponseMessage resp;
+			try
+			{
+				resp = await FeedlineHttp.SendAsync(req).ConfigureAwait(false);
+			}
+			catch (Exception ex)
+			{
+				throw new InvalidOperationException("连不上 feedline 服务（" + url + "）：" + ex.Message);
+			}
+			using (resp)
+			{
+				var body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+				if (!resp.IsSuccessStatusCode)
+				{
+					string err = body;
+					try { err = JObject.Parse(body)["error"]?.ToString() ?? body; }
+					catch { }
+					throw new InvalidOperationException(
+						"feedline 返回 HTTP " + (int)resp.StatusCode + "：" + Truncate(err, 200));
+				}
+				return body;
+			}
+		}
+
+		private async Task<string> FeedlineDescribe()
+		{
+			string cfgBody, healthBody, sourcesBody;
+			try
+			{
+				cfgBody = await FeedlineGet("/config").ConfigureAwait(false);
+				healthBody = await FeedlineRequest(HttpMethod.Get, "/health", null).ConfigureAwait(false);
+				sourcesBody = await FeedlineRequest(HttpMethod.Get, "/sources", null).ConfigureAwait(false);
+			}
+			catch (Exception ex)
+			{
+				return "feedline 不可用：" + ex.Message;
+			}
+			var cfg = JObject.Parse(cfgBody)["config"] as JObject;
+			var health = JObject.Parse(healthBody);
+			var sb = new StringBuilder();
+			sb.Append("feedline：");
+			if (health["ok"]?.Value<bool>() == true)
+				sb.Append("运行中，");
+			sb.Append("信源 ").Append(health["enabled_sources"]).Append("/").Append(health["sources"]).Append(" 启用");
+			sb.Append("，缓存 ").Append(health["items"]).Append(" 条");
+			if (cfg != null)
+			{
+				sb.Append("\n轮询间隔：").Append(cfg["poll_interval_secs"]).Append(" 秒（")
+					.Append(cfg["min_poll_interval_secs"]).Append("-").Append(cfg["max_poll_interval_secs"]).Append("）");
+				var disabled = cfg["disabled_sources"] as JArray;
+				sb.Append("\n停用信源：").Append(disabled != null && disabled.Count > 0 ? string.Join(", ", disabled) : "无");
+				sb.Append("\nnotify_initial：").Append(cfg["notify_initial"]?.Value<bool>() == true ? "on" : "off");
+			}
+			if (JObject.Parse(sourcesBody)["sources"] is JArray srcs)
+			{
+				sb.Append("\n信源：");
+				foreach (var s in srcs)
+				{
+					var id = s["id"]?.ToString() ?? "?";
+					var on = s["enabled"]?.Value<bool>() == true;
+					var err = s["last_error"]?.ToString();
+					sb.Append("\n  ").Append(on ? "● " : "○ ").Append(id)
+						.Append(" ").Append(s["name"]).Append("（").Append(s["item_count"]).Append(" 条");
+					if (!on) sb.Append("，已停用");
+					if (!string.IsNullOrEmpty(err)) sb.Append("，错误：").Append(Truncate(err, 60));
+					sb.Append("）");
+				}
+			}
+			return sb.ToString();
 		}
 
 		private async Task<string> PlaylistControl(string arg)
@@ -2599,9 +2890,8 @@ namespace ChatBridge
 			public float Volume { get; set; } = 100f;
 			// 人声需要 TimePipe 转起来才能出声。没音乐时它可能是暂停的，
 			// 于是播报期间临时放开，最后一个播报结束后再按音乐状态收回去。
-			private int activeCount;
-			// 与 activeCount 分开：ducking 的恢复时机只看“还有没有人在说话”。
-			private int duckRefs;
+			// 具体引用计数由 Player 按 holder 维护：新闻播报轨也走同一套，
+			// 两条轨同时说话时不会互相把对方顶掉。
 
 			public TtsSpeaker(Player player, PlayManager playManager, IVoiceTarget target, string? ffmpegPath)
 			{
@@ -2660,6 +2950,9 @@ namespace ChatBridge
 				Interlocked.Increment(ref generation);
 
 				TtsSource? source = null;
+				// 这条语音在 Player 里的身份：ducking 与 TimePipe 持有都按它登记。
+				var holder = new object();
+				var held = false;
 				try
 				{
 					byte[] audio;
@@ -2697,10 +2990,11 @@ namespace ChatBridge
 						// 并进混音管线：与音乐共用同一个时间轴与编码器，
 						// 音乐继续按自己的节奏拉流，不会因为人声而停。
 						player.MergePipe.Add(source);
-						ActivateTimePipe();
+						player.HoldTimePipeActive(holder, playManager.IsPlaying);
 						// 无条件压低音乐：人声在播期间音乐都该让位，
 						// 包括“播报开始后才开始放的音乐”。
-						DuckMusic();
+						player.HoldMusicDucked(holder, DuckMusicFactor);
+						held = true;
 						Log.Info("ChatBridge: 人声并入混音（{0}，音量 {1:0.#}，时长 {2:0.#}s）",
 							musicOn ? "与音乐同时播放，音乐压低" : "当前无音乐",
 							Volume,
@@ -2772,8 +3066,11 @@ namespace ChatBridge
 						try { player.MergePipe.Remove(source); } catch { }
 						source.Dispose();
 					}
-					UnduckMusic();
-					DeactivateTimePipe();
+					if (held)
+					{
+						player.ReleaseMusicDucked(holder);
+						player.ReleaseTimePipeActive(holder, playManager.IsPlaying);
+					}
 
 					Process? proc;
 					lock (sync)
@@ -2797,66 +3094,6 @@ namespace ChatBridge
 					cancel.Dispose();
 					speakGate.Release();
 				}
-			}
-
-			/// <summary>
-			/// 人声要出声，TimePipe 必须处于运行态。没有音乐时它往往是暂停的
-			/// （停止后自然回到暂停），这里临时放开。
-			///
-			/// 但如果音乐正在播放却被暂停，那是用户自己按的 pause，不能替他恢复 ——
-			/// 之前没有区分这两种“暂停”，合成期间用户按下 pause 会被无声撤销。
-			/// </summary>
-			private void ActivateTimePipe()
-			{
-				lock (sync) activeCount++;
-				if (player.Paused && !playManager.IsPlaying)
-					player.Paused = false;
-			}
-
-			private void DeactivateTimePipe()
-			{
-				var last = false;
-				lock (sync)
-				{
-					if (activeCount == 0)
-						return;
-					activeCount--;
-					last = activeCount == 0;
-				}
-				// 人声都收完了，后面也没有音乐接着放，就把管线收回暂停态，
-				// 免得空转。音乐还在播时一律不动它。
-				if (last && !playManager.IsPlaying)
-					player.Paused = true;
-			}
-
-			/// <summary>
-			/// 压低音乐音量（不改用户的 volume 设定）。引用计数：连续播报时
-			/// 只有最后一段结束才恢复，避免中间那段把音乐顶回来。
-			/// </summary>
-			private void DuckMusic()
-			{
-				var first = false;
-				lock (sync)
-				{
-					first = duckRefs == 0;
-					duckRefs++;
-				}
-				if (first)
-					player.MusicDuckFactor = DuckMusicFactor;
-			}
-
-			private void UnduckMusic()
-			{
-				var last = false;
-				lock (sync)
-				{
-					if (duckRefs == 0)
-						return;
-					duckRefs--;
-					last = duckRefs == 0;
-				}
-				if (last)
-					player.MusicDuckFactor = 1f;
 			}
 
 			private void KillFfmpeg()

@@ -1,0 +1,1021 @@
+// FeedlineNews — TS3AudioBot 插件
+//
+// 独立的“新闻语音轨道”：
+//   feedlined (HTTP webhook) -> 本插件队列 -> Piper 神经 TTS (/mystorage/tts) 合成
+//   -> ffmpeg 转 48kHz/16bit/立体声 PCM -> 并入 Player.MergePipe 与音乐混音。
+//
+// 与 ChatBridge 的 DeepSeek TTS 轨道上下游一致：
+//   上游  本地多语言神经 TTS (Piper) + ffmpeg 转码；
+//   下游  非阻塞 IAudioPassiveProducer 作为额外音源并入 MergePipe，
+//         用 Player.HoldTimePipeActive / HoldMusicDucked 共享持有计数；
+//   音量  每次播报前读取 ChatBridge.settings.json 的 TtsVolume
+//         （即 tts volume / !ttsvolume 那一份），两条语音轨完全一致。
+//
+// 只允许一个导出的 IBotPlugin 类型，其余辅助类型全部嵌套私有。
+
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using NLog;
+using TS3AudioBot;
+using TS3AudioBot.Audio;
+using TS3AudioBot.Config;
+using TS3AudioBot.Plugins;
+using TSLib.Audio;
+
+namespace FeedlineNews
+{
+	public sealed class FeedlineNewsPlugin : IBotPlugin
+	{
+		private static readonly Logger Log = PluginExtensions.GetLogger();
+
+		private const string SettingsFileName = "FeedlineNews.settings.json";
+		private const string ChatBridgeSettingsFileName = "ChatBridge.settings.json";
+		private const string FeedlineConfigFile = "/etc/feedline/config.json";
+		private const int ReadChunk = 64 * 1024;
+		// 与 ChatBridge.TtsSpeaker 相同的音乐压低系数，保持听感一致。
+		private const float DefaultDuckMusicFactor = 0.25f;
+
+		private readonly Player player;
+		private readonly PlayManager playManager;
+		private readonly IAudioPassiveConsumer sink;
+		private readonly string ffmpegPath;
+		private readonly string settingsFile;
+		private readonly string chatBridgeSettingsFile;
+
+		private PluginSettings settings = new PluginSettings();
+
+		private BlockingCollection<Announcement>? queue;
+		private CancellationTokenSource? cts;
+		private TcpListener? listener;
+		private Thread? httpThread;
+		private Thread? workerThread;
+		private int initialized;
+		private volatile string hookToken = string.Empty;
+
+		// 共享音量缓存：ChatBridge.settings.json 偶尔读失败时沿用上一个有效值。
+		private readonly object volumeLock = new object();
+		private float cachedTtsVolume = 100f;
+
+		public FeedlineNewsPlugin(Player player, PlayManager playManager, IVoiceTarget target, ConfRoot confRoot)
+		{
+			this.player = player ?? throw new ArgumentNullException(nameof(player));
+			this.playManager = playManager ?? throw new ArgumentNullException(nameof(playManager));
+			sink = target as IAudioPassiveConsumer
+				?? throw new InvalidOperationException("语音目标不能接收直接写入，无法播报新闻。");
+			var ffmpeg = confRoot?.Tools?.Ffmpeg?.Path?.Value;
+			ffmpegPath = string.IsNullOrWhiteSpace(ffmpeg) ? "ffmpeg" : ffmpeg;
+			settingsFile = Path.Combine(PluginDir(confRoot), SettingsFileName);
+			chatBridgeSettingsFile = Path.Combine(PluginDir(confRoot), ChatBridgeSettingsFileName);
+		}
+
+		public void Initialize()
+		{
+			if (Interlocked.Exchange(ref initialized, 1) != 0)
+				return;
+
+			LoadSettings();
+			hookToken = ResolveHookToken();
+			queue = new BlockingCollection<Announcement>(
+				new ConcurrentQueue<Announcement>(), Math.Max(1, settings.MaxQueue));
+			cts = new CancellationTokenSource();
+
+			StartHttpServer();
+
+			workerThread = new Thread(WorkerLoop)
+			{
+				IsBackground = true,
+				Name = "FeedlineNews-worker",
+			};
+			workerThread.Start();
+
+			Log.Info("FeedlineNews 已启用：webhook {0}，TTS {1}，语速 {2}，队列上限 {3}",
+				settings.Listen + settings.Path, settings.EspeakPath, settings.Speed, settings.MaxQueue);
+		}
+
+		public void Dispose()
+		{
+			if (Interlocked.Exchange(ref initialized, 0) == 0)
+				return;
+
+			try { cts?.Cancel(); } catch { }
+			try { listener?.Stop(); } catch { }
+			try { queue?.CompleteAdding(); } catch { }
+			try { httpThread?.Join(TimeSpan.FromSeconds(1)); } catch { }
+			try { workerThread?.Join(TimeSpan.FromSeconds(3)); } catch { }
+			try { listener = null; } catch { }
+			try { queue?.Dispose(); } catch { }
+			try { cts?.Dispose(); } catch { }
+			Log.Info("FeedlineNews 已停用");
+		}
+
+		private static string PluginDir(ConfRoot? confRoot)
+		{
+			var dir = confRoot?.Plugins?.Path?.Value;
+			if (string.IsNullOrWhiteSpace(dir))
+				dir = "plugin";
+			if (!Path.IsPathRooted(dir))
+				dir = Path.Combine(Directory.GetCurrentDirectory(), dir);
+			return dir;
+		}
+
+		// ── 配置 ───────────────────────────────────────────────────────────
+
+		private sealed class PluginSettings
+		{
+			public string Listen { get; set; } = "127.0.0.1:9000";
+			public string Path { get; set; } = "/feedline-hook";
+			/// <summary>webhook 鉴权 token；为空时尝试从 /etc/feedline/config.json 的 hook 头继承。</summary>
+			public string Token { get; set; } = string.Empty;
+			/// <summary>本地 Piper TTS 启动器。</summary>
+			public string EspeakPath { get; set; } = "/mystorage/tts/bin/tts-piper";
+			public int Speed { get; set; } = 165;
+			public float DuckMusicFactor { get; set; } = DefaultDuckMusicFactor;
+			public int MaxQueue { get; set; } = 50;
+			public int MaxTitleChars { get; set; } = 200;
+		}
+
+		private void LoadSettings()
+		{
+			try
+			{
+				if (!File.Exists(settingsFile))
+					return;
+				var loaded = JsonConvert.DeserializeObject<PluginSettings>(File.ReadAllText(settingsFile));
+				if (loaded == null)
+					return;
+				if (!string.IsNullOrWhiteSpace(loaded.Listen)) settings.Listen = loaded.Listen.Trim();
+				if (!string.IsNullOrWhiteSpace(loaded.Path)) settings.Path = loaded.Path.Trim();
+				if (loaded.Token != null) settings.Token = loaded.Token.Trim();
+				if (!string.IsNullOrWhiteSpace(loaded.EspeakPath)) settings.EspeakPath = loaded.EspeakPath.Trim();
+				if (loaded.Speed >= 80 && loaded.Speed <= 400) settings.Speed = loaded.Speed;
+				if (loaded.DuckMusicFactor > 0 && loaded.DuckMusicFactor <= 1) settings.DuckMusicFactor = loaded.DuckMusicFactor;
+				if (loaded.MaxQueue >= 1) settings.MaxQueue = loaded.MaxQueue;
+				if (loaded.MaxTitleChars >= 20) settings.MaxTitleChars = loaded.MaxTitleChars;
+				Log.Info("FeedlineNews: 已载入设置 {0}", settingsFile);
+			}
+			catch (Exception ex)
+			{
+				Log.Warn(ex, "FeedlineNews: 读不到设置 {0}，使用默认值", settingsFile);
+			}
+		}
+
+		/// <summary>
+		/// webhook token 解析：插件设置优先；否则尝试从 feedline 配置里找到指向
+		/// 本插件监听地址的 hook，取它的 X-Bot-Token 头，避免两处配置漂移。
+		/// </summary>
+		private string ResolveHookToken()
+		{
+			if (settings.Token.Length > 0)
+				return settings.Token;
+			try
+			{
+				if (!File.Exists(FeedlineConfigFile))
+					return string.Empty;
+				var root = JObject.Parse(File.ReadAllText(FeedlineConfigFile));
+				var hooks = root["service"]?["hooks"] as JArray;
+				if (hooks == null)
+					return string.Empty;
+				var selfHostPort = settings.Listen.Trim();
+				foreach (var h in hooks)
+				{
+					var url = h["url"]?.ToString() ?? string.Empty;
+					if (url.IndexOf(selfHostPort, StringComparison.OrdinalIgnoreCase) < 0
+						&& url.IndexOf(':' + PortOf(settings.Listen).ToString(CultureInfo.InvariantCulture) + '/',
+							StringComparison.Ordinal) < 0)
+						continue;
+					var headers = h["headers"] as JObject;
+					if (headers == null)
+						continue;
+					foreach (var kv in headers)
+					{
+						if (kv.Key.Equals("X-Bot-Token", StringComparison.OrdinalIgnoreCase)
+							|| kv.Key.Equals("X-Feedline-Hook-Token", StringComparison.OrdinalIgnoreCase))
+						{
+							var t = kv.Value?.ToString()?.Trim() ?? string.Empty;
+							if (t.Length > 0)
+								return t;
+						}
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				Log.Debug(ex, "FeedlineNews: 从 {0} 继承 hook token 失败", FeedlineConfigFile);
+			}
+			return string.Empty;
+		}
+
+		private static int PortOf(string listen)
+		{
+			var idx = listen.LastIndexOf(':');
+			if (idx >= 0 && int.TryParse(listen.Substring(idx + 1), NumberStyles.Integer,
+				CultureInfo.InvariantCulture, out var port))
+				return port;
+			return 9000;
+		}
+
+		// ── webhook HTTP 服务 ─────────────────────────────────────────────
+
+		private void StartHttpServer()
+		{
+			try
+			{
+				var listen = settings.Listen;
+				var idx = listen.LastIndexOf(':');
+				var host = idx > 0 ? listen.Substring(0, idx) : "127.0.0.1";
+				var portStr = idx >= 0 ? listen.Substring(idx + 1) : listen;
+				if (!int.TryParse(portStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var port)
+					|| port < 1 || port > 65535)
+					throw new InvalidOperationException("Listen 地址无效：" + listen);
+				if (!IPAddress.TryParse(host, out var ip))
+					ip = IPAddress.Loopback;
+
+				listener = new TcpListener(ip, port);
+				listener.Start();
+				var ct = cts!.Token;
+				httpThread = new Thread(() => HttpLoop(listener, ct))
+				{
+					IsBackground = true,
+					Name = "FeedlineNews-http",
+				};
+				httpThread.Start();
+				Log.Info("FeedlineNews webhook: http://{0}:{1}{2}（鉴权：{3}）",
+					host, port, settings.Path, hookToken.Length > 0 ? "X-Bot-Token / Bearer" : "关闭");
+			}
+			catch (Exception ex)
+			{
+				Log.Error(ex, "FeedlineNews: webhook 监听 {0} 启动失败", settings.Listen);
+				listener = null;
+			}
+		}
+
+		private void HttpLoop(TcpListener l, CancellationToken ct)
+		{
+			while (!ct.IsCancellationRequested)
+			{
+				TcpClient client;
+				try
+				{
+					client = l.AcceptTcpClient();
+				}
+				catch (ObjectDisposedException) { break; }
+				catch (SocketException) when (ct.IsCancellationRequested) { break; }
+				catch (Exception ex)
+				{
+					Log.Debug(ex, "FeedlineNews: accept 失败");
+					continue;
+				}
+				ThreadPool.QueueUserWorkItem(_ => HandleClient(client));
+			}
+		}
+
+		private sealed class HttpRequestData
+		{
+			public string Method = string.Empty;
+			public string Path = string.Empty;
+			public Dictionary<string, string> Headers =
+				new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+			public byte[] Body = Array.Empty<byte>();
+		}
+
+		private void HandleClient(TcpClient client)
+		{
+			using (client)
+			{
+				try
+				{
+					client.ReceiveTimeout = 5000;
+					client.SendTimeout = 5000;
+					var stream = client.GetStream();
+					var req = ReadHttpRequest(stream);
+					if (req == null)
+					{
+						SendJson(stream, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad request\"}");
+						return;
+					}
+					if (!req.Method.Equals("POST", StringComparison.OrdinalIgnoreCase)
+						|| !req.Path.Equals(settings.Path, StringComparison.Ordinal))
+					{
+						SendJson(stream, 404, "Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+						return;
+					}
+					if (!Authorized(req))
+					{
+						SendJson(stream, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}");
+						return;
+					}
+					var bodyText = Encoding.UTF8.GetString(req.Body);
+					var result = HandleHook(bodyText);
+					SendJson(stream, 200, "OK", result);
+				}
+				catch (Exception ex)
+				{
+					Log.Debug(ex, "FeedlineNews: 处理 webhook 连接失败");
+				}
+			}
+		}
+
+		private bool Authorized(HttpRequestData req)
+		{
+			if (hookToken.Length == 0)
+				return true;
+			foreach (var kv in req.Headers)
+			{
+				var v = kv.Value.Trim();
+				if (kv.Key.Equals("X-Bot-Token", StringComparison.OrdinalIgnoreCase) && v == hookToken)
+					return true;
+				if (kv.Key.Equals("X-Feedline-Hook-Token", StringComparison.OrdinalIgnoreCase) && v == hookToken)
+					return true;
+				if (kv.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase))
+				{
+					if (v.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+						&& v.Substring(7).Trim() == hookToken)
+						return true;
+				}
+			}
+			return false;
+		}
+
+		private static HttpRequestData? ReadHttpRequest(NetworkStream stream)
+		{
+			var header = new List<byte>(1024);
+			var one = new byte[1];
+			while (header.Count < 32768)
+			{
+				var n = stream.Read(one, 0, 1);
+				if (n <= 0)
+					return null;
+				header.Add(one[0]);
+				var c = header.Count;
+				if (c >= 4 && header[c - 4] == (byte)'\r' && header[c - 3] == (byte)'\n'
+					&& header[c - 2] == (byte)'\r' && header[c - 1] == (byte)'\n')
+					break;
+			}
+			if (header.Count < 4)
+				return null;
+			var headText = Encoding.UTF8.GetString(header.ToArray(), 0, header.Count - 4);
+			var lines = headText.Split(new[] { "\r\n" }, StringSplitOptions.None);
+			if (lines.Length == 0)
+				return null;
+			var first = lines[0].Split(' ');
+			if (first.Length < 2)
+				return null;
+			var req = new HttpRequestData
+			{
+				Method = first[0],
+				Path = first[1].Split('?')[0],
+			};
+			for (var i = 1; i < lines.Length; i++)
+			{
+				var colon = lines[i].IndexOf(':');
+				if (colon <= 0)
+					continue;
+				req.Headers[lines[i].Substring(0, colon).Trim()] = lines[i].Substring(colon + 1).Trim();
+			}
+			var contentLength = 0;
+			if (req.Headers.TryGetValue("Content-Length", out var lenStr))
+				int.TryParse(lenStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out contentLength);
+			contentLength = Math.Max(0, Math.Min(contentLength, 2 * 1024 * 1024));
+			if (contentLength > 0)
+			{
+				var body = new byte[contentLength];
+				var read = 0;
+				while (read < contentLength)
+				{
+					var n = stream.Read(body, read, contentLength - read);
+					if (n <= 0)
+						break;
+					read += n;
+				}
+				if (read != contentLength)
+					Array.Resize(ref body, read);
+				req.Body = body;
+			}
+			return req;
+		}
+
+		private static void SendJson(NetworkStream stream, int code, string reason, string json)
+		{
+			var body = Encoding.UTF8.GetBytes(json);
+			var head = "HTTP/1.1 " + code.ToString(CultureInfo.InvariantCulture) + " " + reason + "\r\n"
+				+ "Content-Type: application/json; charset=utf-8\r\n"
+				+ "Content-Length: " + body.Length.ToString(CultureInfo.InvariantCulture) + "\r\n"
+				+ "Connection: close\r\n"
+				+ "Cache-Control: no-store\r\n\r\n";
+			var headBytes = Encoding.UTF8.GetBytes(head);
+			try
+			{
+				stream.Write(headBytes, 0, headBytes.Length);
+				stream.Write(body, 0, body.Length);
+				stream.Flush();
+			}
+			catch { /* client gone */ }
+		}
+
+		private string HandleHook(string bodyText)
+		{
+			JObject root;
+			try
+			{
+				root = JObject.Parse(bodyText);
+			}
+			catch (Exception ex)
+			{
+				Log.Warn(ex, "FeedlineNews: webhook 请求体不是合法 JSON");
+				return "{\"ok\":false,\"error\":\"bad json\"}";
+			}
+			var ev = root["event"]?.ToString() ?? string.Empty;
+			if (ev != "items.new")
+				return "{\"ok\":true,\"ignored\":\"" + ev.Replace("\"", string.Empty) + "\"}";
+
+			var sourceName = root["source"]?["name"]?.ToString() ?? string.Empty;
+			var sourceLang = root["source"]?["lang"]?.ToString() ?? string.Empty;
+			var queued = 0;
+			var dropped = 0;
+			var received = 0;
+			if (root["items"] is JArray items)
+			{
+				received = items.Count;
+				foreach (var it in items)
+				{
+					var title = it["title"]?.ToString() ?? string.Empty;
+					title = NormalizeTitle(title);
+					if (title.Length == 0)
+						continue;
+					var ann = new Announcement
+					{
+						Title = title,
+						Lang = sourceLang,
+						SourceName = sourceName,
+					};
+					if (TryEnqueue(ann))
+						queued++;
+					else
+					{
+						dropped++;
+						Log.Warn("FeedlineNews: 队列已满（{0}），丢弃 [{1}] {2}",
+							settings.MaxQueue, sourceName, Short(title, 40));
+					}
+				}
+			}
+			if (queued > 0)
+				Log.Info("FeedlineNews: 收到 {0} 条新标题（来源 {1}），入队 {2} 条，丢弃 {3} 条",
+					received, sourceName, queued, dropped);
+			return "{\"ok\":true,\"queued\":" + queued.ToString(CultureInfo.InvariantCulture)
+				+ ",\"dropped\":" + dropped.ToString(CultureInfo.InvariantCulture) + "}";
+		}
+
+		private bool TryEnqueue(Announcement ann)
+		{
+			var q = queue;
+			if (q == null || q.IsAddingCompleted)
+				return false;
+			try
+			{
+				return q.TryAdd(ann);
+			}
+			catch (Exception)
+			{
+				return false;
+			}
+		}
+
+		private sealed class Announcement
+		{
+			public string Title = string.Empty;
+			public string Lang = string.Empty;
+			public string SourceName = string.Empty;
+		}
+
+		private string NormalizeTitle(string title)
+		{
+			if (string.IsNullOrWhiteSpace(title))
+				return string.Empty;
+			var sb = new StringBuilder(title.Length);
+			var lastSpace = false;
+			foreach (var raw in title)
+			{
+				var c = raw;
+				if (char.IsWhiteSpace(c) || char.IsControl(c))
+				{
+					if (!lastSpace)
+						sb.Append(' ');
+					lastSpace = true;
+					continue;
+				}
+				lastSpace = false;
+				sb.Append(c);
+			}
+			var s = sb.ToString().Trim();
+			if (s.Length > settings.MaxTitleChars)
+				s = s.Substring(0, settings.MaxTitleChars);
+			return s;
+		}
+
+		// ── 播报队列（单消费者，严格按入队顺序） ───────────────────────────
+
+		private void WorkerLoop()
+		{
+			var q = queue;
+			var ct = cts!.Token;
+			if (q == null)
+				return;
+			try
+			{
+				foreach (var ann in q.GetConsumingEnumerable(ct))
+				{
+					if (ct.IsCancellationRequested)
+						break;
+					try
+					{
+						ProcessAnnouncement(ann, ct);
+					}
+					catch (Exception ex)
+					{
+						Log.Warn(ex, "FeedlineNews: 播报失败 [{0}] {1}", ann.SourceName, Short(ann.Title, 40));
+					}
+				}
+			}
+			catch (OperationCanceledException)
+			{
+				// 插件停用
+			}
+		}
+
+		private void ProcessAnnouncement(Announcement ann, CancellationToken ct)
+		{
+			if (!sink.Active)
+			{
+				Log.Info("FeedlineNews: bot 当前不发送语音，跳过 [{0}] {1}",
+					ann.SourceName, Short(ann.Title, 40));
+				return;
+			}
+			// 用户手动暂停音乐时不强播，避免覆盖用户的暂停意图；下一条继续尝试。
+			if (playManager.IsPlaying && player.Paused)
+			{
+				Log.Info("FeedlineNews: 音乐处于暂停状态，跳过 [{0}] {1}",
+					ann.SourceName, Short(ann.Title, 40));
+				return;
+			}
+
+			var voice = VoiceFor(ann.Lang, ann.Title);
+			var wav = Path.Combine(Path.GetTempPath(),
+				"feedline-news-" + Guid.NewGuid().ToString("N") + ".wav");
+			Process? ffmpeg = null;
+			NewsSource? source = null;
+			var holder = new object();
+			var held = false;
+			try
+			{
+				var t0 = DateTime.UtcNow;
+				if (!Synthesize(ann.Title, voice, wav, ct))
+				{
+					Log.Warn("FeedlineNews: TTS 合成失败，跳过 [{0}] {1}",
+						ann.SourceName, Short(ann.Title, 40));
+					return;
+				}
+				if (ct.IsCancellationRequested)
+					return;
+				var audioSeconds = WavDurationSeconds(wav);
+				if (audioSeconds <= 0)
+					audioSeconds = 3.0;
+
+				if (playManager.IsPlaying && player.Paused)
+				{
+					Log.Info("FeedlineNews: 合成期间音乐被暂停，跳过 [{0}] {1}",
+						ann.SourceName, Short(ann.Title, 40));
+					return;
+				}
+
+				ffmpeg = StartFfmpeg(wav);
+				var volume = ReadSharedTtsVolume();
+				var gain = AudioValues.HumanVolumeToFactor(volume);
+				var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+				source = new NewsSource(ffmpeg.StandardOutput.BaseStream, gain,
+					() => done.TrySetResult(true));
+				var musicOn = playManager.IsPlaying;
+
+				player.MergePipe.Add(source);
+				player.HoldTimePipeActive(holder, musicOn);
+				player.HoldMusicDucked(holder, settings.DuckMusicFactor);
+				held = true;
+
+				Log.Info("FeedlineNews: 新闻播报 [{0}]「{1}」（语音 {2}，音量 {3:0.#}，时长 {4:0.#}s，{5}）",
+					ann.SourceName, Short(ann.Title, 60), voice, volume, audioSeconds,
+					musicOn ? "与音乐混音，音乐压低" : "当前无音乐");
+
+				var deadline = DateTime.UtcNow.AddSeconds(audioSeconds + 30);
+				while (!done.Task.IsCompleted && !ct.IsCancellationRequested)
+				{
+					if (done.Task.Wait(250))
+						break;
+					if (DateTime.UtcNow >= deadline)
+					{
+						Log.Warn("FeedlineNews: 播报超时 [{0}] {1}", ann.SourceName, Short(ann.Title, 40));
+						break;
+					}
+					if (player.Paused && !playManager.IsPlaying)
+						player.Paused = false;
+					else if (player.Paused && playManager.IsPlaying)
+					{
+						Log.Info("FeedlineNews: 音乐被暂停，中止本条 [{0}] {1}",
+							ann.SourceName, Short(ann.Title, 40));
+						break;
+					}
+				}
+
+				if (done.Task.IsCompleted)
+				{
+					Log.Info("FeedlineNews: 播报完成「{0}」（{1:0.0}s，消费 {2}/{3} 字节）",
+						Short(ann.Title, 60), (DateTime.UtcNow - t0).TotalSeconds,
+						source.Consumed, source.Produced);
+				}
+			}
+			catch (Exception ex)
+			{
+				Log.Warn(ex, "FeedlineNews: 播报异常 [{0}] {1}", ann.SourceName, Short(ann.Title, 40));
+			}
+			finally
+			{
+				if (source != null)
+				{
+					try { player.MergePipe.Remove(source); } catch { }
+					try { source.Dispose(); } catch { }
+				}
+				if (held)
+				{
+					try { player.ReleaseMusicDucked(holder); } catch { }
+					try { player.ReleaseTimePipeActive(holder, playManager.IsPlaying); } catch { }
+				}
+				if (ffmpeg != null)
+				{
+					try { if (!ffmpeg.HasExited) ffmpeg.Kill(); } catch { }
+					try { ffmpeg.Dispose(); } catch { }
+				}
+				try { if (File.Exists(wav)) File.Delete(wav); } catch { }
+			}
+		}
+
+		// ── 语音选择与合成 ─────────────────────────────────────────────────
+
+		/// <summary>
+		/// 按信源 lang 映射本地 TTS 语音代号：zh -> cmn、en -> en-us，
+		/// 其余语言代码（de/fr/es/ru/ko/it/pt…）原样交给 tts-piper 的模型映射。
+		/// lang 为空时按标题是否含 CJK 字符决定。
+		/// </summary>
+		private static string VoiceFor(string? lang, string title)
+		{
+			var l = (lang ?? string.Empty).Trim().ToLowerInvariant();
+			if (l.Length > 0)
+			{
+				if (l == "zh" || l == "zh-cn" || l == "zh-hans" || l == "cmn" || l == "zh-cmn")
+					return "cmn";
+				if (l == "zh-tw" || l == "zh-hk" || l == "zh-hant" || l == "yue")
+					return "yue";
+				if (l == "en" || l == "en-us" || l == "en-gb")
+					return "en-us";
+				return l;
+			}
+			return HasCjk(title) ? "cmn" : "en-us";
+		}
+
+		private static bool HasCjk(string text)
+		{
+			foreach (var c in text)
+			{
+				if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF))
+					return true;
+			}
+			return false;
+		}
+
+		private bool Synthesize(string text, string voice, string wavPath, CancellationToken ct)
+		{
+			if (RunEspeak(text, voice, wavPath, ct) && WavDurationSeconds(wavPath) > 0)
+				return true;
+			// 某些语言码没有对应模型：回退到按文本判断的默认语音再试一次。
+			var fallback = HasCjk(text) ? "cmn" : "en-us";
+			if (!voice.Equals(fallback, StringComparison.OrdinalIgnoreCase))
+			{
+				Log.Warn("FeedlineNews: TTS 语音 {0} 合成失败，回退 {1}", voice, fallback);
+				return RunEspeak(text, fallback, wavPath, ct) && WavDurationSeconds(wavPath) > 0;
+			}
+			return false;
+		}
+
+		private bool RunEspeak(string text, string voice, string wavPath, CancellationToken ct)
+		{
+			try { if (File.Exists(wavPath)) File.Delete(wavPath); } catch { }
+			var psi = new ProcessStartInfo
+			{
+				FileName = settings.EspeakPath,
+				RedirectStandardInput = true,
+				RedirectStandardOutput = true,
+				RedirectStandardError = true,
+				UseShellExecute = false,
+				CreateNoWindow = true,
+			};
+			psi.ArgumentList.Add("-v");
+			psi.ArgumentList.Add(voice);
+			psi.ArgumentList.Add("-s");
+			psi.ArgumentList.Add(settings.Speed.ToString(CultureInfo.InvariantCulture));
+			psi.ArgumentList.Add("--stdin");
+			psi.ArgumentList.Add("-w");
+			psi.ArgumentList.Add(wavPath);
+
+			using var proc = new Process { StartInfo = psi };
+			try
+			{
+				if (!proc.Start())
+					return false;
+				var bytes = Encoding.UTF8.GetBytes(text);
+				proc.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+				proc.StandardInput.BaseStream.Flush();
+				proc.StandardInput.Close();
+
+				// 同步读 stderr，避免管道写满；同时 100ms 轮询以便停用时能及时杀掉进程。
+				var errTask = Task.Run(() => proc.StandardError.ReadToEnd());
+				var deadline = DateTime.UtcNow.AddSeconds(20);
+				while (!proc.WaitForExit(100))
+				{
+					if (ct.IsCancellationRequested || DateTime.UtcNow >= deadline)
+					{
+						try { if (!proc.HasExited) proc.Kill(); } catch { }
+						return false;
+					}
+				}
+				var err = string.Empty;
+				try { err = errTask.Result; } catch { }
+				if (proc.ExitCode != 0)
+				{
+					Log.Debug("FeedlineNews: TTS 退出码 {0}：{1}", proc.ExitCode, Short(err, 200));
+					return false;
+				}
+				return true;
+			}
+			catch (Exception ex)
+			{
+				Log.Warn(ex, "FeedlineNews: 启动本地 TTS 失败（{0}）", settings.EspeakPath);
+				return false;
+			}
+		}
+
+		/// <summary>读 WAV 头的 byteRate/data 长度估算时长；读不出返回 0。</summary>
+		private static double WavDurationSeconds(string wavPath)
+		{
+			try
+			{
+				if (!File.Exists(wavPath))
+					return 0;
+				using var fs = new FileStream(wavPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+				var head = new byte[44];
+				if (fs.Read(head, 0, head.Length) < 44)
+					return 0;
+				if (head[0] != 'R' || head[1] != 'I' || head[2] != 'F' || head[3] != 'F'
+					|| head[8] != 'W' || head[9] != 'A' || head[10] != 'V' || head[11] != 'E')
+					return 0;
+				var byteRate = BitConverter.ToInt32(head, 28);
+				var dataSize = BitConverter.ToInt32(head, 40);
+				if (byteRate <= 0 || dataSize <= 0)
+				{
+					var total = fs.Length - 44;
+					if (byteRate <= 0) byteRate = 44100;
+					return total / (double)byteRate;
+				}
+				return dataSize / (double)byteRate;
+			}
+			catch
+			{
+				return 0;
+			}
+		}
+
+		// ── ffmpeg 转码（与 ChatBridge TtsSpeaker 同一管道） ────────────────
+
+		private Process StartFfmpeg(string inputPath)
+		{
+			var psi = new ProcessStartInfo
+			{
+				FileName = ffmpegPath,
+				RedirectStandardOutput = true,
+				RedirectStandardError = true,
+				UseShellExecute = false,
+				CreateNoWindow = true,
+			};
+			psi.ArgumentList.Add("-hide_banner");
+			psi.ArgumentList.Add("-loglevel");
+			psi.ArgumentList.Add("error");
+			psi.ArgumentList.Add("-i");
+			psi.ArgumentList.Add(inputPath);
+			foreach (var arg in new[] { "-ac", "2", "-ar", "48000", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1" })
+				psi.ArgumentList.Add(arg);
+			var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+			proc.ErrorDataReceived += (s, e) =>
+			{
+				if (!string.IsNullOrEmpty(e.Data))
+					Log.Debug("FeedlineNews ffmpeg: {0}", e.Data);
+			};
+			if (!proc.Start())
+				throw new InvalidOperationException("无法启动 ffmpeg。");
+			proc.BeginErrorReadLine();
+			return proc;
+		}
+
+		// ── 与现有 TTS 轨共用同一份音量（ChatBridge.settings.json 的 TtsVolume） ──
+
+		private float ReadSharedTtsVolume()
+		{
+			lock (volumeLock)
+			{
+				try
+				{
+					if (File.Exists(chatBridgeSettingsFile))
+					{
+						var root = JObject.Parse(File.ReadAllText(chatBridgeSettingsFile));
+						var tok = root["TtsVolume"];
+						if (tok != null
+							&& float.TryParse(tok.ToString(), NumberStyles.Float,
+								CultureInfo.InvariantCulture, out var v))
+						{
+							if (v < 0) v = 0;
+							if (v > 100) v = 100;
+							cachedTtsVolume = v;
+						}
+					}
+				}
+				catch (Exception ex)
+				{
+					Log.Debug(ex, "FeedlineNews: 读取共享播报音量失败，沿用 {0:0.#}", cachedTtsVolume);
+				}
+				return cachedTtsVolume;
+			}
+		}
+
+		private static string Short(string text, int max)
+		{
+			if (text == null)
+				return string.Empty;
+			return text.Length <= max ? text : text.Substring(0, Math.Max(0, max - 1)) + "…";
+		}
+
+		// ── 非阻塞音源（与 ChatBridge TtsSource 同构） ─────────────────────
+
+		/// <summary>
+		/// 后台线程把 ffmpeg stdout 预读进环形队列，Read 只做内存拷贝：
+		/// 队列空就返回 0，绝不阻塞 MergePipe 里的其它音源（音乐 / 另一条语音轨）。
+		/// 数据为 48kHz/16bit/立体声 PCM，gain 按采样点缩放。
+		/// </summary>
+		private sealed class NewsSource : IAudioPassiveProducer, IDisposable
+		{
+			private const int MaxPending = 8 * 1024 * 1024;
+
+			private readonly Stream stream;
+			private readonly Action onEnd;
+			private readonly float gain;
+			private readonly Thread readerThread;
+			private readonly object queueLock = new object();
+
+			private byte[] queue = new byte[256 * 1024];
+			private int head;
+			private int tail;
+			private volatile bool eof;
+			private volatile bool disposed;
+			private int ended;
+			private long consumed;
+			private long produced;
+
+			public NewsSource(Stream stream, float gain, Action onEnd)
+			{
+				this.stream = stream;
+				this.gain = gain;
+				this.onEnd = onEnd;
+				readerThread = new Thread(ReadLoop)
+				{
+					IsBackground = true,
+					Name = "feedline-news-reader",
+				};
+				readerThread.Start();
+			}
+
+			private void ReadLoop()
+			{
+				var chunk = new byte[ReadChunk];
+				try
+				{
+					while (!disposed)
+					{
+						int read;
+						try { read = stream.Read(chunk, 0, chunk.Length); }
+						catch { break; }
+						if (read <= 0)
+							break;
+						Append(chunk, read);
+					}
+				}
+				finally
+				{
+					eof = true;
+				}
+			}
+
+			private void Append(byte[] data, int count)
+			{
+				while (!disposed)
+				{
+					lock (queueLock)
+					{
+						if (tail - head + count <= MaxPending)
+						{
+							if (tail + count > queue.Length)
+							{
+								var live = tail - head;
+								if (live + count > queue.Length)
+								{
+									var bigger = new byte[Math.Max(queue.Length * 2, live + count)];
+									Buffer.BlockCopy(queue, head, bigger, 0, live);
+									queue = bigger;
+								}
+								else
+								{
+									Buffer.BlockCopy(queue, head, queue, 0, live);
+								}
+								head = 0;
+								tail = live;
+							}
+							Buffer.BlockCopy(data, 0, queue, tail, count);
+							tail += count;
+							Interlocked.Add(ref produced, count);
+							return;
+						}
+					}
+					Thread.Sleep(10);
+				}
+			}
+
+			public long Consumed => Interlocked.Read(ref consumed);
+			public long Produced => Interlocked.Read(ref produced);
+
+			public int Read(byte[] buffer, int offset, int length, out Meta? meta)
+			{
+				meta = null;
+				int take;
+				lock (queueLock)
+				{
+					var available = tail - head;
+					if (available > 0)
+					{
+						take = Math.Min(available, length);
+						take &= ~1;
+						if (take <= 0)
+							return 0;
+						ApplyGain(queue, head, buffer, offset, take, gain);
+						head += take;
+						if (head == tail)
+							head = tail = 0;
+						Interlocked.Add(ref consumed, take);
+						return take;
+					}
+				}
+				if (eof && Interlocked.Exchange(ref ended, 1) == 0)
+					onEnd();
+				return 0;
+			}
+
+			private static void ApplyGain(byte[] src, int srcOffset, byte[] dst, int dstOffset, int count, float gain)
+			{
+				if (Math.Abs(gain - 1f) < 0.001f)
+				{
+					Buffer.BlockCopy(src, srcOffset, dst, dstOffset, count);
+					return;
+				}
+				for (var i = 0; i + 1 < count; i += 2)
+				{
+					var sample = (short)(src[srcOffset + i] | (src[srcOffset + i + 1] << 8));
+					var value = (int)(sample * gain);
+					if (value > short.MaxValue) value = short.MaxValue;
+					else if (value < short.MinValue) value = short.MinValue;
+					dst[dstOffset + i] = (byte)value;
+					dst[dstOffset + i + 1] = (byte)(value >> 8);
+				}
+			}
+
+			public void Dispose()
+			{
+				disposed = true;
+				try { stream.Dispose(); } catch { }
+				try { readerThread.Join(TimeSpan.FromSeconds(1)); } catch { }
+			}
+		}
+	}
+}

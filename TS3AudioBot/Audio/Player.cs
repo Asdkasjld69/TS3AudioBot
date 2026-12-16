@@ -8,6 +8,7 @@
 // program. If not, see <https://opensource.org/licenses/OSL-3.0>.
 
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using TS3AudioBot.Config;
 using TS3AudioBot.Helper;
@@ -247,6 +248,10 @@ namespace TS3AudioBot.Audio
 		/// <summary>Extra factor applied on top of <see cref="Volume"/>, used to duck
 		/// music under a voice announcement without clobbering the user's setting.</summary>
 		private float duckFactor = 1f;
+		/// <summary>Independent voice tracks holding the music ducked. Each holder
+		/// contributes its own factor; the strongest duck (lowest factor) wins, so
+		/// overlapping tracks never restore the music when the first one finishes.</summary>
+		private readonly Dictionary<object, float> duckHolders = new Dictionary<object, float>();
 
 		/// <summary>How long music takes to swell back after an announcement.</summary>
 		public static readonly TimeSpan MusicUnduckFade = TimeSpan.FromMilliseconds(500);
@@ -265,36 +270,117 @@ namespace TS3AudioBot.Audio
 			get { lock (gainLock) return duckFactor; }
 			set
 			{
-				var clamped = value < 0 ? 0f : (value > 1 ? 1f : value);
-				var fadesUp = false;
-				var beforeGain = 0f;
-				var afterGain = 0f;
 				lock (gainLock)
 				{
-					var rising = clamped > duckFactor;
-					var beforeFactor = volumeFactor * duckFactor;
-					duckFactor = clamped;
-					if (rising)
-					{
-						MusicVolume.RampGainTo(volumeFactor * duckFactor, MusicUnduckFade);
-						fadesUp = true;
-						beforeGain = AudioValues.FactorToHumanVolume(beforeFactor);
-						afterGain = AudioValues.FactorToHumanVolume(volumeFactor * duckFactor);
-					}
-					else
-					{
-						ApplyGain();
-					}
+					duckHolders.Clear();
+					SetDuckFactorLocked(value);
 				}
+			}
+		}
+
+		/// <summary>
+		/// Duck music on behalf of an independent voice track. Holders accumulate:
+		/// the effective factor is the lowest held factor, and music is restored
+		/// only after every holder has released.
+		/// </summary>
+		public void HoldMusicDucked(object holder, float factor)
+		{
+			if (holder is null) throw new ArgumentNullException(nameof(holder));
+			lock (gainLock)
+			{
+				duckHolders[holder] = factor < 0 ? 0f : (factor > 1 ? 1f : factor);
+				RecomputeDuckLocked();
+			}
+		}
+
+		/// <summary>Release a holder acquired with <see cref="HoldMusicDucked"/>.</summary>
+		public void ReleaseMusicDucked(object holder)
+		{
+			if (holder is null) return;
+			lock (gainLock)
+			{
+				if (!duckHolders.Remove(holder)) return;
+				RecomputeDuckLocked();
+			}
+		}
+
+		/// <summary>Must be called with <see cref="gainLock"/> held.</summary>
+		private void RecomputeDuckLocked()
+		{
+			var f = 1f;
+			foreach (var held in duckHolders.Values)
+			{
+				if (held < f) f = held;
+			}
+			SetDuckFactorLocked(f);
+		}
+
+		/// <summary>Must be called with <see cref="gainLock"/> held.</summary>
+		private void SetDuckFactorLocked(float value)
+		{
+			var clamped = value < 0 ? 0f : (value > 1 ? 1f : value);
+			var fadesUp = false;
+			var beforeGain = 0f;
+			var afterGain = 0f;
+			var rising = clamped > duckFactor;
+			var beforeFactor = volumeFactor * duckFactor;
+			duckFactor = clamped;
+			if (rising)
+			{
+				MusicVolume.RampGainTo(volumeFactor * duckFactor, MusicUnduckFade);
+				fadesUp = true;
+				beforeGain = AudioValues.FactorToHumanVolume(beforeFactor);
+				afterGain = AudioValues.FactorToHumanVolume(volumeFactor * duckFactor);
+			}
+			else
+			{
+				ApplyGain();
+			}
+			if (fadesUp)
+			{
 				// Outside the lock: Read() takes the same lock, and logging can block.
-				if (fadesUp)
-					Log.Info("音乐音量 {0:0.#} -> {1:0.#}，{2:0}ms 线性淡入",
-						beforeGain, afterGain, MusicUnduckFade.TotalMilliseconds);
+				Log.Info("音乐音量 {0:0.#} -> {1:0.#}，{2:0}ms 线性淡入",
+					beforeGain, afterGain, MusicUnduckFade.TotalMilliseconds);
 			}
 		}
 
 		/// <summary>Must be called with <see cref="gainLock"/> held.</summary>
 		private void ApplyGain() => MusicVolume.Gain = volumeFactor * duckFactor;
+
+		// ── Voice tracks (TTS, news, ...) ──────────────────────────────────────
+		// 多条独立音源可能同时说话。TimePipe 的“临时运行”必须按持有者引用计数：
+		// 否则第一条语音结束时会把 TimePipe 收回暂停态，还在播的另一条就静音了。
+		private readonly object voiceLock = new object();
+		private readonly HashSet<object> timePipeHolders = new HashSet<object>();
+
+		/// <summary>
+		/// A voice track asks TimePipe to run while it is audible. If the pipe is
+		/// paused only because no music is playing, it is resumed; a user pause
+		/// during active music is left alone.
+		/// </summary>
+		public void HoldTimePipeActive(object holder, bool musicPlaying)
+		{
+			if (holder is null) throw new ArgumentNullException(nameof(holder));
+			lock (voiceLock)
+			{
+				timePipeHolders.Add(holder);
+				if (Paused && !musicPlaying)
+					Paused = false;
+			}
+		}
+
+		/// <summary>Release a holder acquired with <see cref="HoldTimePipeActive"/>.</summary>
+		public void ReleaseTimePipeActive(object holder, bool musicPlaying)
+		{
+			if (holder is null) return;
+			lock (voiceLock)
+			{
+				if (!timePipeHolders.Remove(holder)) return;
+				// 还有别的语音轨在播就不收回；音乐还在播时一律不动它。
+				if (timePipeHolders.Count == 0 && !musicPlaying)
+					Paused = true;
+			}
+		}
 
 		public bool Paused
 		{

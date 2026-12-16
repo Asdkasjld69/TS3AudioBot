@@ -107,7 +107,23 @@ ts3ab-ctl send <目标> <内容>
 ts3ab-ctl send <目标> -          # 正文从 stdin 读，逐字保真
 ts3ab-ctl say [--voice stella|tide] <文本>   # 语音播报
 ts3ab-ctl say stop                            # 打断播报
+ts3ab-ctl fx                                  # 音频效果链状态
+ts3ab-ctl fx params [模块]                    # 查看参数、范围与说明
+ts3ab-ctl fx preset <名称>                    # 预设：parking/loudness/russian/deep/sharp/default
+ts3ab-ctl fx set <模块> <参数> <值>           # 微调任意参数
+ts3ab-ctl fx reset                            # 恢复默认参数
+ts3ab-ctl feedline status                     # feedline 新闻服务状态
+ts3ab-ctl feedline interval 60                # 新闻轮询间隔（10-3600 秒，持久化）
+ts3ab-ctl feedline disable <id> | enable <id> # 启停单个信源（持久化）
+ts3ab-ctl feedline notify_initial on|off      # 首次抓取是否也播报
+ts3ab-ctl feedline refresh [all|<id>]         # 立即刷新
+ts3ab-ctl feedline sources                    # 信源列表
+ts3ab-ctl feedline config [JSON]              # 直接读写 feedlined /config
 ```
+
+`feedline` 命令把请求转给本机 `127.0.0.1:8787` 的 feedlined HTTP API
+（token 取自 `/etc/feedline/config.json` 的 `service.token`），改动由
+feedlined 自己写回 `/etc/feedline/config.json`，重启后仍然生效。
 
 `send` 让模型能以 bot 的身份给指定客户端发私信，目标可以是昵称、
 `#clientId` 或 `uid:<uid>`；带空格的昵称用双引号包起来。正文不做任何转义、
@@ -178,8 +194,11 @@ ts3ab-ctl tts volume +10 | -10       # 增量；不带数字则报告当前值
 `volume` 命令只管音乐：音量已从共享的 `VolumePipe` 移到只包住音乐源的
 `MusicVolumeProducer`，所以把音乐调到 0 时人声照常可闻。压低走独立的
 `MusicDuckFactor`，不写 `Player.Volume`，因此播报中说「音量 +10」仍按设定值
-计算（50 → 60，而不是 25.6 → 35.6）。连续播报用引用计数，只有最后一段
-结束才恢复，中间那段不会把音乐顶回来。
+计算（50 → 60，而不是 25.6 → 35.6）。连续播报、以及并发的其他语音轨（如新闻播报）
+都用独立 holder 登记在 `Player` 上：只有全部释放才恢复，任一轨结束都不会把音乐顶回来。
+`Player.MusicDuckFactor` 的直接赋值仍保留（清空全部 holder 后设单一值），
+两条语音轨各用 `HoldMusicDucked` / `ReleaseMusicDucked`，TimePipe 的临时运行同理用
+`HoldTimePipeActive` / `ReleaseTimePipeActive`。
 
 均衡器在 duck 与淡入期间都冻结增益：`MusicDuckFactor` 在淡入开始那一瞬
 就已经是 1（ramp 在 `MusicVolumeProducer` 里还跑着），所以只看它会漏掉
@@ -187,7 +206,11 @@ ts3ab-ctl tts volume +10 | -10       # 增量；不带数字则报告当前值
 斜坡吃回去。现在判据是 `duckFactor < 1 || MusicVolume.IsRamping`。
 
 `tts volume` 只管人声，不影响 `!volume`，反之亦然：两者是两条独立的增益，
-在 `PassiveMergePipe` 里各自生效后才相加。数值按 0-100 钳制，`+N/-N`
+在 `PassiveMergePipe` 里各自生效后才相加。
+
+**所有 TTS 轨道共用同一份音设定**：FeedlineNews 的新闻播报轨每次播报前读取
+本文件里的 `TtsVolume`（与 `tts volume` / `!ttsvolume` 写的同一份），
+用同一个 `AudioValues.HumanVolumeToFactor` 映射，所以两条语音轨音量永远一致。数值按 0-100 钳制，`+N/-N`
 以当前值为基准。
 
 聊天里用 `!ttsvolume`（两个重载：无参数查值，带参数设值），与
