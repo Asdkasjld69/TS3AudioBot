@@ -55,7 +55,12 @@ namespace FeedlineNews
 
 		private PluginSettings settings = new PluginSettings();
 
-		private BlockingCollection<Announcement>? queue;
+		// 待播报队列：LinkedList 便于在容量不足时从“新”的一端丢（保留旧条目，
+		// 保持从旧到新的朗读顺序）。所有访问都在 queueLock 下进行。
+		private readonly object queueLock = new object();
+		private readonly LinkedList<Announcement> queue = new LinkedList<Announcement>();
+		private int queueCapacity = 50;
+		private bool queueClosed;
 		private CancellationTokenSource? cts;
 		private TcpListener? listener;
 		private Thread? httpThread;
@@ -86,8 +91,12 @@ namespace FeedlineNews
 
 			LoadSettings();
 			hookToken = ResolveHookToken();
-			queue = new BlockingCollection<Announcement>(
-				new ConcurrentQueue<Announcement>(), Math.Max(1, settings.MaxQueue));
+			queueCapacity = Math.Max(1, settings.MaxQueue);
+			lock (queueLock)
+			{
+				queue.Clear();
+				queueClosed = false;
+			}
 			cts = new CancellationTokenSource();
 
 			StartHttpServer();
@@ -110,11 +119,14 @@ namespace FeedlineNews
 
 			try { cts?.Cancel(); } catch { }
 			try { listener?.Stop(); } catch { }
-			try { queue?.CompleteAdding(); } catch { }
+			lock (queueLock)
+			{
+				queueClosed = true;
+				Monitor.PulseAll(queueLock);
+			}
 			try { httpThread?.Join(TimeSpan.FromSeconds(1)); } catch { }
 			try { workerThread?.Join(TimeSpan.FromSeconds(3)); } catch { }
 			try { listener = null; } catch { }
-			try { queue?.Dispose(); } catch { }
 			try { cts?.Dispose(); } catch { }
 			Log.Info("FeedlineNews 已停用");
 		}
@@ -467,6 +479,9 @@ namespace FeedlineNews
 					if (a.Item1 != b.Item1) return a.Item1.CompareTo(b.Item1);
 					return a.Item2.CompareTo(b.Item2);
 				});
+				// 先整理成 Announcement 列表（已按 ts 从旧到新），再一次性入队：
+				// 剩余容量不够时，丢掉列表尾部（最新的），保留较旧的条目先念。
+				var batch = new List<Announcement>(ordered.Count);
 				foreach (var entry in ordered)
 				{
 					var it = entry.Item3;
@@ -474,41 +489,55 @@ namespace FeedlineNews
 					title = NormalizeTitle(title);
 					if (title.Length == 0)
 						continue;
-					var ann = new Announcement
+					batch.Add(new Announcement
 					{
 						Title = title,
 						Lang = sourceLang,
 						SourceName = sourceName,
-					};
-					if (TryEnqueue(ann))
-						queued++;
-					else
-					{
-						dropped++;
-						Log.Warn("FeedlineNews: 队列已满（{0}），丢弃 [{1}] {2}",
-							settings.MaxQueue, sourceName, Short(title, 40));
-					}
+					});
 				}
+				EnqueueBatch(batch, sourceName, out queued, out dropped);
 			}
-			if (queued > 0)
+			if (queued > 0 || dropped > 0)
 				Log.Info("FeedlineNews: 收到 {0} 条新标题（来源 {1}），入队 {2} 条，丢弃 {3} 条",
 					received, sourceName, queued, dropped);
 			return "{\"ok\":true,\"queued\":" + queued.ToString(CultureInfo.InvariantCulture)
 				+ ",\"dropped\":" + dropped.ToString(CultureInfo.InvariantCulture) + "}";
 		}
 
-		private bool TryEnqueue(Announcement ann)
+		/// <summary>
+		/// 把已经排好序（ts 从旧到新）的一批条目并入队列。
+		/// 容量不足时从“新”的一端丢弃：保留较旧的先念，最新的被丢弃，
+		/// 这样既不会打乱从旧到新的朗读顺序，也保证队列不超 MaxQueue。
+		/// </summary>
+		private void EnqueueBatch(List<Announcement> batch, string sourceName, out int queued, out int dropped)
 		{
-			var q = queue;
-			if (q == null || q.IsAddingCompleted)
-				return false;
-			try
+			queued = 0;
+			dropped = 0;
+			if (batch.Count == 0)
+				return;
+			lock (queueLock)
 			{
-				return q.TryAdd(ann);
-			}
-			catch (Exception)
-			{
-				return false;
+				if (queueClosed)
+				{
+					dropped = batch.Count;
+					return;
+				}
+				var room = Math.Max(0, queueCapacity - queue.Count);
+				var take = Math.Min(room, batch.Count);
+				for (var i = 0; i < take; i++)
+				{
+					queue.AddLast(batch[i]);
+					queued++;
+				}
+				for (var i = take; i < batch.Count; i++)
+				{
+					dropped++;
+					Log.Warn("FeedlineNews: 队列已满（{0}），丢弃最新的 [{1}] {2}",
+						queueCapacity, sourceName, Short(batch[i].Title, 40));
+				}
+				if (take > 0)
+					Monitor.PulseAll(queueLock);
 			}
 		}
 
@@ -548,29 +577,35 @@ namespace FeedlineNews
 
 		private void WorkerLoop()
 		{
-			var q = queue;
 			var ct = cts!.Token;
-			if (q == null)
-				return;
-			try
+			while (!ct.IsCancellationRequested)
 			{
-				foreach (var ann in q.GetConsumingEnumerable(ct))
+				Announcement? ann = null;
+				lock (queueLock)
 				{
-					if (ct.IsCancellationRequested)
-						break;
-					try
+					while (queue.Count == 0 && !queueClosed && !ct.IsCancellationRequested)
 					{
-						ProcessAnnouncement(ann, ct);
+						try { Monitor.Wait(queueLock, 250); }
+						catch (ThreadInterruptedException) { break; }
 					}
-					catch (Exception ex)
+					if (ct.IsCancellationRequested || (queueClosed && queue.Count == 0))
+						break;
+					if (queue.First != null)
 					{
-						Log.Warn(ex, "FeedlineNews: 播报失败 [{0}] {1}", ann.SourceName, Short(ann.Title, 40));
+						ann = queue.First.Value;
+						queue.RemoveFirst();
 					}
 				}
-			}
-			catch (OperationCanceledException)
-			{
-				// 插件停用
+				if (ann == null)
+					continue;
+				try
+				{
+					ProcessAnnouncement(ann, ct);
+				}
+				catch (Exception ex)
+				{
+					Log.Warn(ex, "FeedlineNews: 播报失败 [{0}] {1}", ann.SourceName, Short(ann.Title, 40));
+				}
 			}
 		}
 
