@@ -50,6 +50,8 @@ namespace FeedlineNews
 		private const float DefaultDuckMusicFactor = 0.25f;
 		// 朗读人声期间背景提示音（片头/循环/片尾）的压低系数，避免盖过人声。
 		private const float DefaultCueSpeechDuckFactor = 0.25f;
+		// 最后一条人声结束前多久开始交叉淡入到片尾（秒）。
+		private const double OutroFadeLeadSeconds = 0.5;
 		// 背景提示音统一解码成 48kHz / 16bit / 立体声 PCM（帧对齐）。
 		private const int PcmFrameBytes = 4;
 		private const int PcmBytesPerSecond = 48000 * 2 * 2;
@@ -684,7 +686,7 @@ namespace FeedlineNews
 
 		/// <summary>
 		/// 一次播报会话：片头提示音 → 13 秒后开始逐条朗读 → 内容够长则循环提示音
-		/// → 全部读完后在下一个循环点接片尾提示音。
+		/// → 最后一条朗读结束前交叉淡入片尾提示音。
 		/// </summary>
 		private void ProcessSession(CancellationToken ct)
 		{
@@ -762,7 +764,9 @@ namespace FeedlineNews
 
 				if (naturalEnd)
 				{
-					// 朗读全部结束，恢复提示音原音量再进入片尾。
+					// 朗读全部结束：若尚未触发交叉淡入（例如剩余量估算偏差），这里补上；
+					// 提示音同时线性恢复到原音量再进入片尾。
+					cue.StartOutroFade();
 					cue.SetSpeechDucked(false);
 					cue.MarkSpeakingDone();
 					WaitCueCompletion(cue, ct);
@@ -784,6 +788,13 @@ namespace FeedlineNews
 					try { player.ReleaseTimePipeActive(holder, playManager.IsPlaying); } catch { }
 				}
 			}
+		}
+
+		/// <summary>队列里是否已经没有待播报条目。</summary>
+		private bool IsQueueEmpty()
+		{
+			lock (queueLock)
+				return queue.First == null;
 		}
 
 		/// <summary>跳过并丢弃当前队列里的全部条目（保持原有的逐条日志）。</summary>
@@ -981,9 +992,10 @@ namespace FeedlineNews
 
 				var deadline = DateTime.UtcNow.AddSeconds(audioSeconds + 30);
 				var aborted = false;
+				var outroFadeStarted = false;
 				while (!done.Task.IsCompleted && !ct.IsCancellationRequested)
 				{
-					if (done.Task.Wait(250))
+					if (done.Task.Wait(50))
 						break;
 					if (DateTime.UtcNow >= deadline)
 					{
@@ -1006,6 +1018,18 @@ namespace FeedlineNews
 							ann.SourceName, Short(ann.Title, 40));
 						aborted = true;
 						break;
+					}
+					else if (!outroFadeStarted && IsQueueEmpty())
+					{
+						// 最后一条即将结束时：不等循环点，直接开始交叉淡入片尾。
+						var totalBytes = source.Produced > 0 ? source.Produced : (long)(audioSeconds * PcmBytesPerSecond);
+						var remaining = (totalBytes - source.Consumed) / (double)PcmBytesPerSecond;
+						if (remaining <= OutroFadeLeadSeconds)
+						{
+							Log.Info("FeedlineNews: 最后一条即将结束（剩余 {0:0.0}s），开始交叉淡入片尾提示音", Math.Max(0, remaining));
+							cue.StartOutroFade();
+							outroFadeStarted = true;
+						}
 					}
 				}
 
@@ -1424,7 +1448,7 @@ namespace FeedlineNews
 		/// </summary>
 		private sealed class CueSource : IAudioPassiveProducer, IDisposable
 		{
-			private enum Stage { Intro, Loop, Outro, Waiting, Done }
+			private enum Stage { Intro, Loop, Outro, Crossfade, Waiting, Done }
 
 			private readonly byte[]? intro;
 			private readonly byte[]? loop;
@@ -1445,6 +1469,13 @@ namespace FeedlineNews
 			private long consumed;
 			private long introConsumed;
 			private int speakingDone;
+			private bool outroFadeRequested;
+			private byte[]? fadeFromPcm;
+			private bool fadeFromLoop;
+			private int fadeFromPos;
+			private int outroPos;
+			private long xfadeRemaining;
+			private long xfadeTotal;
 			private volatile bool disposed;
 
 			public CueSource(byte[]? intro, byte[]? loop, byte[]? outro, float gain, float speechDuckFactor)
@@ -1476,6 +1507,17 @@ namespace FeedlineNews
 			public TaskCompletionSource<bool> Completion => completion;
 
 			public void MarkSpeakingDone() => Interlocked.Exchange(ref speakingDone, 1);
+
+			/// <summary>最后一条人声即将结束时调用：不等循环点，直接交叉淡入到片尾。</summary>
+			public void StartOutroFade()
+			{
+				lock (sync)
+				{
+					if (stage == Stage.Outro || stage == Stage.Crossfade || stage == Stage.Done || outro == null)
+						return;
+					outroFadeRequested = true;
+				}
+			}
 
 			/// <summary>人声朗读期间压低提示音；读完线性恢复。</summary>
 			public void SetSpeechDucked(bool ducked)
@@ -1538,6 +1580,15 @@ namespace FeedlineNews
 				}
 			}
 
+			private static short ReadShort(byte[] src, int offset)
+				=> (short)(src[offset] | (src[offset + 1] << 8));
+
+			private static void WriteShort(byte[] dst, int offset, short value)
+			{
+				dst[offset] = (byte)value;
+				dst[offset + 1] = (byte)(value >> 8);
+			}
+
 			public int Read(byte[] buffer, int offset, int length, out Meta? meta)
 			{
 				meta = null;
@@ -1545,6 +1596,35 @@ namespace FeedlineNews
 					return 0;
 				lock (sync)
 				{
+					if (outroFadeRequested)
+					{
+						outroFadeRequested = false;
+						if (stage == Stage.Intro || stage == Stage.Loop)
+						{
+							fadeFromPcm = stage == Stage.Intro ? intro : loop;
+							fadeFromLoop = stage == Stage.Loop;
+							fadeFromPos = pos;
+							outroPos = 0;
+							xfadeRemaining = SpeechUnduckFadeSamples;
+							xfadeTotal = SpeechUnduckFadeSamples;
+							stage = Stage.Crossfade;
+							// 与交叉淡入同步：提示音从朗读压低音量线性恢复到原音量。
+							if (Math.Abs(speechGain - 1f) >= 1e-4f && (speechRampRemaining <= 0 || speechTarget < 1f))
+							{
+								speechTarget = 1f;
+								speechRampRemaining = SpeechUnduckFadeSamples;
+								speechRampStep = (1f - speechGain) / SpeechUnduckFadeSamples;
+							}
+						}
+						else if (stage == Stage.Waiting)
+						{
+							pos = 0;
+							outroPos = 0;
+							stage = outro != null ? Stage.Outro : Stage.Done;
+							if (stage == Stage.Done)
+								Complete();
+						}
+					}
 					while (true)
 					{
 						switch (stage)
@@ -1611,6 +1691,95 @@ namespace FeedlineNews
 							pos += take;
 							consumed += take;
 							return take;
+						}
+						case Stage.Crossfade:
+						{
+							var fromPcm = fadeFromPcm;
+							var toPcm = outro;
+							if (fromPcm == null || toPcm == null || xfadeRemaining <= 0)
+							{
+								fadeFromPcm = null;
+								pos = outroPos;
+								outroPos = 0;
+								stage = toPcm != null ? Stage.Outro : Stage.Done;
+								if (stage == Stage.Done)
+									Complete();
+								continue;
+							}
+							var maxShorts = length / 2;
+							var n = (int)Math.Min(maxShorts, xfadeRemaining);
+							n -= n % 2;
+							if (n <= 0)
+							{
+								fadeFromPcm = null;
+								pos = outroPos;
+								outroPos = 0;
+								stage = Stage.Outro;
+								continue;
+							}
+							var framesTotal = Math.Max(1L, xfadeTotal / 2);
+							var framesDone = (xfadeTotal - xfadeRemaining) / 2;
+							var frames = n / 2;
+							for (long f = 0; f < frames; f++)
+							{
+								var wTo = (float)(framesDone + f + 1) / framesTotal;
+								if (wTo > 1f) wTo = 1f;
+								var wFrom = 1f - wTo;
+								short fL = 0, fR = 0, tL = 0, tR = 0;
+								if (fadeFromPos + PcmFrameBytes <= fromPcm.Length)
+								{
+									fL = ReadShort(fromPcm, fadeFromPos);
+									fR = ReadShort(fromPcm, fadeFromPos + 2);
+									fadeFromPos += PcmFrameBytes;
+								}
+								else if (fadeFromLoop)
+								{
+									fadeFromPos = 0;
+									if (fromPcm.Length >= PcmFrameBytes)
+									{
+										fL = ReadShort(fromPcm, 0);
+										fR = ReadShort(fromPcm, 2);
+										fadeFromPos = PcmFrameBytes;
+									}
+								}
+								if (outroPos + PcmFrameBytes <= toPcm.Length)
+								{
+									tL = ReadShort(toPcm, outroPos);
+									tR = ReadShort(toPcm, outroPos + 2);
+									outroPos += PcmFrameBytes;
+								}
+								var mixedL = (int)Math.Round((fL * wFrom + tL * wTo) * (gain * speechGain));
+								var mixedR = (int)Math.Round((fR * wFrom + tR * wTo) * (gain * speechGain));
+								if (mixedL > short.MaxValue) mixedL = short.MaxValue;
+								else if (mixedL < short.MinValue) mixedL = short.MinValue;
+								if (mixedR > short.MaxValue) mixedR = short.MaxValue;
+								else if (mixedR < short.MinValue) mixedR = short.MinValue;
+								WriteShort(buffer, offset + (int)f * PcmFrameBytes, (short)mixedL);
+								WriteShort(buffer, offset + (int)f * PcmFrameBytes + 2, (short)mixedR);
+								// speechGain 按 short 推进（与 ApplyCueGain 一致）。
+								for (var c = 0; c < 2 && speechRampRemaining > 0; c++)
+								{
+									speechGain += speechRampStep;
+									speechRampRemaining--;
+									if (speechRampRemaining == 0)
+									{
+										speechGain = speechTarget;
+										speechRampStep = 0f;
+									}
+								}
+							}
+							xfadeRemaining -= n;
+							consumed += n;
+							if (!fadeFromLoop)
+								Interlocked.Add(ref introConsumed, n);
+							if (xfadeRemaining <= 0)
+							{
+								fadeFromPcm = null;
+								pos = outroPos;
+								outroPos = 0;
+								stage = Stage.Outro;
+							}
+							return n;
 						}
 						case Stage.Waiting:
 						{
