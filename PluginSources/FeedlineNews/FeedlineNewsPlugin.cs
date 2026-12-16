@@ -447,8 +447,29 @@ namespace FeedlineNews
 			if (root["items"] is JArray items)
 			{
 				received = items.Count;
-				foreach (var it in items)
+				// 播报顺序：同一批新条目按 ts 从旧到新（升序）。feedlined 已经排好序，
+				// 这里再按 ts 稳定排序一次，防止别处推来的事件顺序不对。
+				// 没有 ts 的条目按 ts=0 排在最前（保持相对顺序），与 feedlined 一致。
+				var ordered = new List<Tuple<long, int, JToken>>(items.Count);
+				for (var i = 0; i < items.Count; i++)
 				{
+					var it = items[i];
+					long ts = 0;
+					var tsTok = it["ts"];
+					if (tsTok != null && tsTok.Type == JTokenType.Integer)
+						ts = tsTok.Value<long>();
+					else if (tsTok != null)
+						long.TryParse(tsTok.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out ts);
+					ordered.Add(Tuple.Create(ts, i, it));
+				}
+				ordered.Sort((a, b) =>
+				{
+					if (a.Item1 != b.Item1) return a.Item1.CompareTo(b.Item1);
+					return a.Item2.CompareTo(b.Item2);
+				});
+				foreach (var entry in ordered)
+				{
+					var it = entry.Item3;
 					var title = it["title"]?.ToString() ?? string.Empty;
 					title = NormalizeTitle(title);
 					if (title.Length == 0)

@@ -44,7 +44,8 @@
 
 ## 行为
 
-- 只处理 `event=items.new`；同一请求内按 `items` 数组顺序入队，单消费者严格 FIFO 播报。
+- 只处理 `event=items.new`；同一批新条目按 `ts` 从旧到新（升序）入队，单消费者严格 FIFO 播报
+  （feedlined 在发 `items.new` 前已按 ts 升序排序，插件入队前再按 ts 稳定排序兜底）。
 - 队列满（默认 50）时丢弃并记 WARN，不阻塞 webhook 响应。
 - bot 当前不发送语音（`IVoiceTarget` 非 Active）或音乐被用户暂停时跳过本条，避免覆盖用户意图。
 - 播报期间音乐压低到 `DuckMusicFactor`，结束后与 ChatBridge 一样 0.5 秒淡入恢复。
