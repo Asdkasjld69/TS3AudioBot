@@ -253,7 +253,7 @@ namespace TS3AudioBot.Audio
 		/// overlapping tracks never restore the music when the first one finishes.</summary>
 		private readonly Dictionary<object, float> duckHolders = new Dictionary<object, float>();
 
-		/// <summary>How long music takes to swell back after an announcement.</summary>
+		/// <summary>How long music takes to ramp down/back up around an announcement.</summary>
 		public static readonly TimeSpan MusicUnduckFade = TimeSpan.FromMilliseconds(500);
 
 		/// <summary>
@@ -261,9 +261,9 @@ namespace TS3AudioBot.Audio
 		/// 1 = no ducking. Voice announcements are unaffected because they bypass
 		/// the music wrapper entirely.
 		///
-		/// Ducking down is immediate so the voice is clean from its first syllable;
-		/// coming back up is a 0.5s linear fade, because a hard jump from 25% to the
-		/// user's setting is audible as a click-and-swell right when the sentence ends.
+		/// Both edges are a 0.5s linear ramp: ducking down lets the music give way
+		/// instead of cutting abruptly, and coming back up swells linearly instead of
+		/// jumping from 25% to the user's setting.
 		/// </summary>
 		public float MusicDuckFactor
 		{
@@ -319,29 +319,17 @@ namespace TS3AudioBot.Audio
 		private void SetDuckFactorLocked(float value)
 		{
 			var clamped = value < 0 ? 0f : (value > 1 ? 1f : value);
-			var fadesUp = false;
-			var beforeGain = 0f;
-			var afterGain = 0f;
-			var rising = clamped > duckFactor;
+			if (Math.Abs(clamped - duckFactor) < 1e-6f)
+				return;
+			var falling = clamped < duckFactor;
 			var beforeFactor = volumeFactor * duckFactor;
 			duckFactor = clamped;
-			if (rising)
-			{
-				MusicVolume.RampGainTo(volumeFactor * duckFactor, MusicUnduckFade);
-				fadesUp = true;
-				beforeGain = AudioValues.FactorToHumanVolume(beforeFactor);
-				afterGain = AudioValues.FactorToHumanVolume(volumeFactor * duckFactor);
-			}
-			else
-			{
-				ApplyGain();
-			}
-			if (fadesUp)
-			{
-				// Outside the lock: Read() takes the same lock, and logging can block.
-				Log.Info("音乐音量 {0:0.#} -> {1:0.#}，{2:0}ms 线性淡入",
-					beforeGain, afterGain, MusicUnduckFade.TotalMilliseconds);
-			}
+			MusicVolume.RampGainTo(volumeFactor * duckFactor, MusicUnduckFade);
+			var beforeGain = AudioValues.FactorToHumanVolume(beforeFactor);
+			var afterGain = AudioValues.FactorToHumanVolume(volumeFactor * duckFactor);
+			// Outside the lock: Read() takes the same lock, and logging can block.
+			Log.Info("音乐音量 {0:0.#} -> {1:0.#}，{2:0}ms 线性{3}",
+				beforeGain, afterGain, MusicUnduckFade.TotalMilliseconds, falling ? "淡出" : "淡入");
 		}
 
 		/// <summary>Must be called with <see cref="gainLock"/> held.</summary>
