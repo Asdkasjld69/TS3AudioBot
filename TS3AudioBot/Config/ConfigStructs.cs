@@ -247,7 +247,7 @@ namespace TS3AudioBot.Config
 			"Extra read-ahead buffer in seconds for icy/radio network streams.\n" +
 			"0 disables it. A few seconds absorb short network hiccups that would otherwise\n" +
 			"cause dropouts; larger values add playback latency.");
-		public ConfigValue<TimeSpan> AloneStopDelay { get; } = new ConfigValue<TimeSpan>("alone_stop_delay", TimeSpan.FromHours(1),
+		public ConfigValue<TimeSpan> AloneStopDelay { get; } = new ConfigValue<TimeSpan>("alone_stop_delay", TimeSpan.FromMinutes(30),
 			"When the bot has been alone in its channel for longer than this duration, it stops all audio\n" +
 			"(music and voice announcements) until someone rejoins. Set to 0 to disable.\n" +
 			"You can specify the time in the ISO-8601 format \"PT30S\" or like: 15s, 1h, 3m30s");
