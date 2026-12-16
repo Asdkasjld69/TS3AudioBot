@@ -193,7 +193,9 @@ namespace ChatBridge
 			"feedline status（状态）、feedline interval <秒>（轮询间隔，10-3600）、" +
 			"feedline disable <信源id> / feedline enable <信源id>、feedline notify_initial on|off、" +
 			"feedline refresh [信源id|all]、feedline sources（信源列表）、" +
-			"feedline add <id> <lang> <url> <名称>（新增/更新自定义 RSS 源）、feedline remove <id>（删除自定义源）。" +
+			"feedline add <id> <lang> <url> <名称>（新增/更新自定义 RSS 源）、feedline remove <id>（删除自定义源）、" +
+			"feedline items [信源id|all] [数量]（读取已缓存的新闻标题/链接/摘要；沙箱里读不到 feedline 的 token 和 /etc 配置，" +
+			"要查新闻内容一律走这个命令，不要自己去读 /etc/feedline/config.json 或直接 curl 8787）。" +
 			"用户说新闻太频繁/太久没更新就调 interval；说某些源不想要就 disable；" +
 			"要加新 RSS 源用 add（id 用字母数字下划线，lang 如 zh/en/de，url 必须以 http 开头）。";
 
@@ -1419,7 +1421,7 @@ namespace ChatBridge
 					+ "send <目标> <内容>（目标可为昵称、#clientId 或 uid:...）\n"
 					+ "say [--voice stella|tide] <文本> | say stop（语音播报 / 打断）\n"
 					+ "fx [参数...]（音频效果链：fx help / fx preset / fx params / fx set ...）\n"
-					+ "feedline [status|interval <秒>|enable|disable <id>|notify_initial on|off|refresh [id|all]|sources|add <id> <lang> <url> <名称>|remove <id>]";
+					+ "feedline [status|interval <秒>|enable|disable <id>|notify_initial on|off|refresh [id|all]|sources|items [id|all] [数量]|add <id> <lang> <url> <名称>|remove <id>]";
 
 			case "status":
 				return DescribeStatus();
@@ -1927,6 +1929,8 @@ namespace ChatBridge
 				return await FeedlinePost("/refresh?source=" + Uri.EscapeDataString(q), string.Empty).ConfigureAwait(false);
 			case "sources":
 				return await FeedlineGet("/sources").ConfigureAwait(false);
+			case "items":
+				return await FeedlineItems(rest).ConfigureAwait(false);
 			case "add":
 				return await FeedlineAddSource(rest).ConfigureAwait(false);
 			case "remove":
@@ -1934,7 +1938,7 @@ namespace ChatBridge
 				return await FeedlineRemoveSource(rest.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)[0]).ConfigureAwait(false);
 			default:
 				throw new InvalidOperationException(
-					"用法：feedline [status|interval [秒]|enable <源>|disable <源>|notify_initial on|off|refresh [源|all]|sources|add <id> <lang> <url> <名称...>|remove <id>|config [JSON]]");
+					"用法：feedline [status|interval [秒]|enable <源>|disable <源>|notify_initial on|off|refresh [源|all]|sources|items [源|all] [数量]|add <id> <lang> <url> <名称...>|remove <id>|config [JSON]]");
 			}
 		}
 
@@ -2016,6 +2020,61 @@ namespace ChatBridge
 				["custom_sources"] = list,
 			});
 			return "已删除自定义信源 " + sourceId + "。" + await FeedlinePatch(payload).ConfigureAwait(false);
+		}
+
+		/// <summary>
+		/// 读取新闻条目内容：<c>feedline items [源|all] [数量]</c>。
+		/// 插件代持 token 请求 feedlined 的 GET /items，沙箱里的模型不需要
+		/// 读 /etc/feedline/config.json（那里在沙箱里不可见）。
+		/// 输出每行一条：序号. [来源] 标题，下面缩进两行分别是链接和摘要（截断）。
+		/// </summary>
+		private async Task<string> FeedlineItems(string rest)
+		{
+			var args = (rest ?? string.Empty).Trim()
+				.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+			var source = "all";
+			var limit = 10;
+			foreach (var a in args)
+			{
+				if (int.TryParse(a, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n))
+				{
+					if (n < 1 || n > 100)
+						throw new InvalidOperationException("数量范围 1-100。");
+					limit = n;
+				}
+				else
+				{
+					source = a;
+				}
+			}
+			var path = "/items?source=" + Uri.EscapeDataString(source)
+				+ "&limit=" + limit.ToString(CultureInfo.InvariantCulture);
+			var body = await FeedlineRequest(HttpMethod.Get, path, null).ConfigureAwait(false);
+			JObject root;
+			try { root = JObject.Parse(body); }
+			catch { return body; }
+			var items = root["items"] as JArray;
+			var total = root["total"]?.Value<int>() ?? (items?.Count ?? 0);
+			if (items == null || items.Count == 0)
+				return "feedline：信源 " + source + " 没有缓存的条目（total=0）。可先 feedline refresh " + source + "。";
+			var sb = new StringBuilder();
+			sb.Append("feedline 条目（").Append(source).Append("，显示 ").Append(items.Count)
+				.Append("/").Append(total).Append(" 条）：");
+			var idx = 1;
+			foreach (var it in items)
+			{
+				var title = it["title"]?.ToString() ?? string.Empty;
+				var name = it["source_name"]?.ToString() ?? string.Empty;
+				var link = it["link"]?.ToString() ?? string.Empty;
+				var summary = (it["summary"]?.ToString() ?? string.Empty)
+					.Replace("\r", " ").Replace("\n", " ").Trim();
+				if (summary.Length > 120) summary = summary.Substring(0, 120) + "…";
+				sb.Append("\n").Append(idx).Append(". [").Append(name).Append("] ").Append(title);
+				if (link.Length > 0) sb.Append("\n   ").Append(link);
+				if (summary.Length > 0) sb.Append("\n   ").Append(summary);
+				idx++;
+			}
+			return sb.ToString();
 		}
 
 		private async Task<string> FeedlineSetDisabled(string sourceId, bool disabled)
