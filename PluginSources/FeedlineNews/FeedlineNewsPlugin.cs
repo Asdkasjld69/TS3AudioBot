@@ -494,6 +494,7 @@ namespace FeedlineNews
 						Title = title,
 						Lang = sourceLang,
 						SourceName = sourceName,
+						Ts = entry.Item1,
 					});
 				}
 				EnqueueBatch(batch, sourceName, out queued, out dropped);
@@ -506,9 +507,9 @@ namespace FeedlineNews
 		}
 
 		/// <summary>
-		/// 把已经排好序（ts 从旧到新）的一批条目并入队列。
-		/// 容量不足时从“新”的一端丢弃：保留较旧的先念，最新的被丢弃，
-		/// 这样既不会打乱从旧到新的朗读顺序，也保证队列不超 MaxQueue。
+		/// 把一批条目并入队列。队列整体（现有 + 新批）始终按 ts 从旧到新排列；
+		/// 超过 MaxQueue 时丢弃**最旧的**、保留**最新的**（容量上限内始终是最新的一批），
+		/// 保留的条目仍按从旧到新朗读。
 		/// </summary>
 		private void EnqueueBatch(List<Announcement> batch, string sourceName, out int queued, out int dropped)
 		{
@@ -523,20 +524,43 @@ namespace FeedlineNews
 					dropped = batch.Count;
 					return;
 				}
-				var room = Math.Max(0, queueCapacity - queue.Count);
-				var take = Math.Min(room, batch.Count);
-				for (var i = 0; i < take; i++)
+
+				// 合并现有队列与新批，按 ts 升序稳定排序（同 ts 保持到达顺序）。
+				// 用原始下标做次序键：(ts, 到达顺序, 条目)
+				var indexed = new List<Tuple<long, int, Announcement>>(queue.Count + batch.Count);
+				var order = 0;
+				foreach (var a in queue)
+					indexed.Add(Tuple.Create(a.Ts, order++, a));
+				foreach (var b in batch)
+					indexed.Add(Tuple.Create(b.Ts, order++, b));
+				indexed.Sort((a, b) =>
 				{
-					queue.AddLast(batch[i]);
-					queued++;
-				}
-				for (var i = take; i < batch.Count; i++)
+					var c = a.Item1.CompareTo(b.Item1);
+					return c != 0 ? c : a.Item2.CompareTo(b.Item2);
+				});
+
+				var overflow = Math.Max(0, indexed.Count - queueCapacity);
+				var batchSet = new HashSet<Announcement>(batch);
+				// 丢弃最旧的（排序后的前 overflow 条）
+				for (var i = 0; i < overflow; i++)
 				{
-					dropped++;
-					Log.Warn("FeedlineNews: 队列已满（{0}），丢弃最新的 [{1}] {2}",
-						queueCapacity, sourceName, Short(batch[i].Title, 40));
+					var old = indexed[i].Item3;
+					if (batchSet.Contains(old))
+						dropped++;
+					Log.Warn("FeedlineNews: 队列已满（{0}），丢弃最旧的 [{1}] {2}",
+						queueCapacity,
+						string.IsNullOrEmpty(old.SourceName) ? sourceName : old.SourceName,
+						Short(old.Title, 40));
 				}
-				if (take > 0)
+				queue.Clear();
+				for (var i = overflow; i < indexed.Count; i++)
+				{
+					var a = indexed[i].Item3;
+					queue.AddLast(a);
+					if (batchSet.Contains(a))
+						queued++;
+				}
+				if (queue.Count > 0)
 					Monitor.PulseAll(queueLock);
 			}
 		}
@@ -546,6 +570,7 @@ namespace FeedlineNews
 			public string Title = string.Empty;
 			public string Lang = string.Empty;
 			public string SourceName = string.Empty;
+			public long Ts;
 		}
 
 		private string NormalizeTitle(string title)
