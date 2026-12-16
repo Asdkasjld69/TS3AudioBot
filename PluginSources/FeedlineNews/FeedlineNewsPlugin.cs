@@ -19,6 +19,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -32,6 +33,7 @@ using TS3AudioBot;
 using TS3AudioBot.Audio;
 using TS3AudioBot.Config;
 using TS3AudioBot.Plugins;
+using TSLib;
 using TSLib.Audio;
 
 namespace FeedlineNews
@@ -60,6 +62,7 @@ namespace FeedlineNews
 
 		private readonly Player player;
 		private readonly PlayManager playManager;
+		private readonly TSLib.Full.Book.Connection book;
 		private readonly IAudioPassiveConsumer sink;
 		private readonly string ffmpegPath;
 		private readonly string settingsFile;
@@ -84,10 +87,11 @@ namespace FeedlineNews
 		private readonly object volumeLock = new object();
 		private float cachedTtsVolume = 100f;
 
-		public FeedlineNewsPlugin(Player player, PlayManager playManager, IVoiceTarget target, ConfRoot confRoot)
+		public FeedlineNewsPlugin(Player player, PlayManager playManager, IVoiceTarget target, ConfRoot confRoot, TSLib.Full.Book.Connection book)
 		{
 			this.player = player ?? throw new ArgumentNullException(nameof(player));
 			this.playManager = playManager ?? throw new ArgumentNullException(nameof(playManager));
+			this.book = book ?? throw new ArgumentNullException(nameof(book));
 			sink = target as IAudioPassiveConsumer
 				?? throw new InvalidOperationException("语音目标不能接收直接写入，无法播报新闻。");
 			var ffmpeg = confRoot?.Tools?.Ffmpeg?.Path?.Value;
@@ -647,11 +651,60 @@ namespace FeedlineNews
 			}
 		}
 
+		/// <summary>
+		/// 检查 bot 当前所在频道里是否有其他普通客户端（排除自己和 ServerQuery）。
+		/// 客户端列表由 TSLib 的 Book 根据服务器事件维护；读取失败时保守视为“无其他人”，
+		/// 宁可跳过本条也不在无人频道里空播。
+		/// </summary>
+		private bool HasOtherClientInOwnChannel()
+		{
+			try
+			{
+				var self = book.Self();
+				if (self == null)
+					return false;
+				var ownChannel = self.Channel;
+				TSLib.Full.Book.Client[] clients;
+				try
+				{
+					clients = book.Clients.Values.ToArray();
+				}
+				catch (Exception ex)
+				{
+					Log.Debug(ex, "FeedlineNews: 读取频道客户端列表失败，按无其他用户处理");
+					return false;
+				}
+				foreach (var c in clients)
+				{
+					if (c.Id == self.Id)
+						continue;
+					if (c.Channel != ownChannel)
+						continue;
+					if (c.ClientType == ClientType.Query)
+						continue;
+					return true;
+				}
+				return false;
+			}
+			catch (Exception ex)
+			{
+				Log.Debug(ex, "FeedlineNews: 检查频道其他用户失败，按无其他用户处理");
+				return false;
+			}
+		}
+
 		private void ProcessAnnouncement(Announcement ann, CancellationToken ct)
 		{
 			if (!sink.Active)
 			{
 				Log.Info("FeedlineNews: bot 当前不发送语音，跳过 [{0}] {1}",
+					ann.SourceName, Short(ann.Title, 40));
+				return;
+			}
+			// 频道内没有其他人时不播报：避免对空气合成、消耗 TTS 额度并压低正在播放的音乐。
+			if (!HasOtherClientInOwnChannel())
+			{
+				Log.Info("FeedlineNews: 频道内没有其他用户，跳过 [{0}] {1}",
 					ann.SourceName, Short(ann.Title, 40));
 				return;
 			}
