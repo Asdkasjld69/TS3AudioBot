@@ -38,7 +38,7 @@
   的 `X-Bot-Token` 请求头继承 token。
 - `EspeakPath` 指向 `/mystorage/tts/bin/tts-piper`（Piper 神经 TTS，venv 与模型都在
   `/mystorage/tts` 内自包含运行）；字段名沿用旧名（历史兼容）。
-- 语音选择按 `source.lang`：`zh` → `cmn`（zh_CN-huayan-medium），`en` → `en-us`
+- 语音选择按 `source.lang`：`zh` → `cmn`（zh_CN-chaowen-medium），`en` → `en-us`
   （en_US-lessac-medium），其余语言码（de/fr/es/ru/ko/it/pt/en-gb…）由 `tts-piper`
   映射到对应 Piper 模型；未知语言合成失败时回退到按标题 CJK 判断的默认语音。
 
@@ -67,7 +67,7 @@ systemctl restart ts3audiobot.service
 ```
 /mystorage/tts/bin/tts-piper        启动器（走 Piper venv）
 /mystorage/tts/venv/                piper-tts 1.9.1 + onnxruntime 1.20.1
-/mystorage/tts/models/              Piper 语音模型（zh_CN-huayan、en_US-lessac/ryan、
+/mystorage/tts/models/              Piper 语音模型（zh_CN-chaowen、en_US-lessac/ryan、
                                     en_GB-alba、de、fr、es、ru、ko、it、pt）
 ```
 
