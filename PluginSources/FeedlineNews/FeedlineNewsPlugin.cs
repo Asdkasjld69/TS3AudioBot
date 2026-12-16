@@ -48,6 +48,11 @@ namespace FeedlineNews
 		private const int ReadChunk = 64 * 1024;
 		// 与 ChatBridge.TtsSpeaker 相同的音乐压低系数，保持听感一致。
 		private const float DefaultDuckMusicFactor = 0.25f;
+		// 朗读人声期间背景提示音（片头/循环/片尾）的压低系数，避免盖过人声。
+		private const float DefaultCueSpeechDuckFactor = 0.25f;
+		// 背景提示音统一解码成 48kHz / 16bit / 立体声 PCM（帧对齐）。
+		private const int PcmFrameBytes = 4;
+		private const int PcmBytesPerSecond = 48000 * 2 * 2;
 
 		// ── DeepSeek TTS（与 ChatBridge 同一接口与凭据）──
 		private const string TtsEndpoint = "https://api.deepseek.com/v1/tools/tts";
@@ -87,6 +92,13 @@ namespace FeedlineNews
 		private readonly object volumeLock = new object();
 		private float cachedTtsVolume = 100f;
 
+		// 片头 / 循环 / 片尾提示音（预解码后的 PCM 缓存，整个插件生命周期只读共享）。
+		private readonly object cueLock = new object();
+		private bool cueReady;
+		private byte[]? cueIntroPcm;
+		private byte[]? cueLoopPcm;
+		private byte[]? cueOutroPcm;
+
 		public FeedlineNewsPlugin(Player player, PlayManager playManager, IVoiceTarget target, ConfRoot confRoot, TSLib.Full.Book.Connection book)
 		{
 			this.player = player ?? throw new ArgumentNullException(nameof(player));
@@ -116,6 +128,12 @@ namespace FeedlineNews
 			cts = new CancellationTokenSource();
 
 			StartHttpServer();
+
+			// 后台预解码片头/循环/片尾，第一场播报可以直接播放。
+			ThreadPool.QueueUserWorkItem(_ =>
+			{
+				try { EnsureCuesLoaded(); } catch { }
+			});
 
 			workerThread = new Thread(WorkerLoop)
 			{
@@ -168,8 +186,18 @@ namespace FeedlineNews
 			/// <summary>DeepSeek TTS 音色：stella（女声，默认）或 tide（男声）。</summary>
 			public string Voice { get; set; } = TtsDefaultVoice;
 			public float DuckMusicFactor { get; set; } = DefaultDuckMusicFactor;
+			/// <summary>朗读人声期间背景提示音的压低系数（1 = 不压低）。</summary>
+			public float CueSpeechDuckFactor { get; set; } = DefaultCueSpeechDuckFactor;
 			public int MaxQueue { get; set; } = 50;
 			public int MaxTitleChars { get; set; } = 200;
+			/// <summary>播报会话片头提示音。</summary>
+			public string CueIntro { get; set; } = "/mystorage/audio/Breaking_News_Brief_intro.mp3";
+			/// <summary>播报会话循环提示音。</summary>
+			public string CueLoop { get; set; } = "/mystorage/audio/Breaking_News_Brief_loop.mp3";
+			/// <summary>播报会话片尾提示音。</summary>
+			public string CueOutro { get; set; } = "/mystorage/audio/Breaking_News_Brief_outro.mp3";
+			/// <summary>片头开始播放后等待多少秒再开始朗读第一条新闻。</summary>
+			public double CueIntroDelaySeconds { get; set; } = 13.0;
 		}
 
 		private void LoadSettings()
@@ -189,8 +217,14 @@ namespace FeedlineNews
 				if (voiceFellBack)
 					Log.Info("FeedlineNews: 未知音色「{0}」，降级为默认 {1}", loaded.Voice, TtsDefaultVoice);
 				if (loaded.DuckMusicFactor > 0 && loaded.DuckMusicFactor <= 1) settings.DuckMusicFactor = loaded.DuckMusicFactor;
+				if (loaded.CueSpeechDuckFactor > 0 && loaded.CueSpeechDuckFactor <= 1) settings.CueSpeechDuckFactor = loaded.CueSpeechDuckFactor;
 				if (loaded.MaxQueue >= 1) settings.MaxQueue = loaded.MaxQueue;
 				if (loaded.MaxTitleChars >= 20) settings.MaxTitleChars = loaded.MaxTitleChars;
+				if (!string.IsNullOrWhiteSpace(loaded.CueIntro)) settings.CueIntro = loaded.CueIntro.Trim();
+				if (!string.IsNullOrWhiteSpace(loaded.CueLoop)) settings.CueLoop = loaded.CueLoop.Trim();
+				if (!string.IsNullOrWhiteSpace(loaded.CueOutro)) settings.CueOutro = loaded.CueOutro.Trim();
+				if (loaded.CueIntroDelaySeconds >= 0 && loaded.CueIntroDelaySeconds <= 300)
+					settings.CueIntroDelaySeconds = loaded.CueIntroDelaySeconds;
 				Log.Info("FeedlineNews: 已载入设置 {0}", settingsFile);
 			}
 			catch (Exception ex)
@@ -627,7 +661,6 @@ namespace FeedlineNews
 			var ct = cts!.Token;
 			while (!ct.IsCancellationRequested)
 			{
-				Announcement? ann = null;
 				lock (queueLock)
 				{
 					while (queue.Count == 0 && !queueClosed && !ct.IsCancellationRequested)
@@ -637,23 +670,207 @@ namespace FeedlineNews
 					}
 					if (ct.IsCancellationRequested || (queueClosed && queue.Count == 0))
 						break;
-					if (queue.First != null)
-					{
-						ann = queue.First.Value;
-						queue.RemoveFirst();
-					}
 				}
-				if (ann == null)
-					continue;
 				try
 				{
-					ProcessAnnouncement(ann, ct);
+					ProcessSession(ct);
 				}
 				catch (Exception ex)
 				{
-					Log.Warn(ex, "FeedlineNews: 播报失败 [{0}] {1}", ann.SourceName, Short(ann.Title, 40));
+					Log.Warn(ex, "FeedlineNews: 播报会话异常");
 				}
 			}
+		}
+
+		/// <summary>
+		/// 一次播报会话：片头提示音 → 13 秒后开始逐条朗读 → 内容够长则循环提示音
+		/// → 全部读完后在下一个循环点接片尾提示音。
+		/// </summary>
+		private void ProcessSession(CancellationToken ct)
+		{
+			if (!sink.Active)
+			{
+				DropQueue("bot 当前不发送语音");
+				return;
+			}
+			// 频道内没有其他人时不播报：避免对空气合成、消耗 TTS 额度并压低正在播放的音乐。
+			if (!HasOtherClientInOwnChannel())
+			{
+				DropQueue("频道内没有其他用户");
+				return;
+			}
+			// 用户手动暂停音乐时不强播，避免覆盖用户的暂停意图；下一条继续尝试。
+			if (playManager.IsPlaying && player.Paused)
+			{
+				DropQueue("音乐处于暂停状态");
+				return;
+			}
+
+			EnsureCuesLoaded();
+			byte[]? introPcm;
+			byte[]? loopPcm;
+			byte[]? outroPcm;
+			lock (cueLock)
+			{
+				introPcm = cueIntroPcm;
+				loopPcm = cueLoopPcm;
+				outroPcm = cueOutroPcm;
+			}
+
+			var voice = settings.Voice;
+			var volume = ReadSharedTtsVolume();
+			var gain = AudioValues.HumanVolumeToFactor(volume);
+			var musicOn = playManager.IsPlaying;
+			var holder = new object();
+			var cue = new CueSource(introPcm, loopPcm, outroPcm, gain, settings.CueSpeechDuckFactor);
+			var cueHeld = false;
+			try
+			{
+				player.MergePipe.Add(cue);
+				player.HoldTimePipeActive(holder, musicOn);
+				player.HoldMusicDucked(holder, settings.DuckMusicFactor);
+				cueHeld = true;
+
+				Log.Info("FeedlineNews: 开始新闻播报（语音 {0}，音量 {1:0.#}，{2}）",
+					voice, volume, musicOn ? "与音乐混音，音乐压低" : "当前无音乐");
+
+				var introDelayDone = false;
+				var naturalEnd = true;
+				while (!ct.IsCancellationRequested)
+				{
+					Announcement? ann = null;
+					lock (queueLock)
+					{
+						if (queue.First != null)
+						{
+							ann = queue.First.Value;
+							queue.RemoveFirst();
+						}
+					}
+					if (ann == null)
+						break;
+
+					if (!PlayAnnouncement(ann, voice, cue, ref introDelayDone, ct))
+					{
+						naturalEnd = false;
+						break;
+					}
+				}
+
+				if (ct.IsCancellationRequested)
+					naturalEnd = false;
+
+				if (naturalEnd)
+				{
+					// 朗读全部结束，恢复提示音原音量再进入片尾。
+					cue.SetSpeechDucked(false);
+					cue.MarkSpeakingDone();
+					WaitCueCompletion(cue, ct);
+					Log.Info("FeedlineNews: 新闻播报会话结束");
+				}
+			}
+			catch (Exception ex)
+			{
+				Log.Warn(ex, "FeedlineNews: 播报会话异常");
+			}
+			finally
+			{
+				try { cue.SetSpeechDucked(false); } catch { }
+				try { player.MergePipe.Remove(cue); } catch { }
+				try { cue.Dispose(); } catch { }
+				if (cueHeld)
+				{
+					try { player.ReleaseMusicDucked(holder); } catch { }
+					try { player.ReleaseTimePipeActive(holder, playManager.IsPlaying); } catch { }
+				}
+			}
+		}
+
+		/// <summary>跳过并丢弃当前队列里的全部条目（保持原有的逐条日志）。</summary>
+		private void DropQueue(string reason)
+		{
+			lock (queueLock)
+			{
+				while (queue.First != null)
+				{
+					var ann = queue.First.Value;
+					queue.RemoveFirst();
+					Log.Info("FeedlineNews: {0}，跳过 [{1}] {2}",
+						reason, ann.SourceName, Short(ann.Title, 40));
+				}
+			}
+		}
+
+		/// <summary>
+		/// 等待片头提示音播放到 CueIntroDelaySeconds；进度以提示音已消费的 PCM
+		/// 字节数折算，确保朗读真正在 intro 开始播放 13 秒后才开始。
+		/// 返回 false 表示会话应中止（取消 / 音乐被暂停 / bot 不再发送语音）。
+		/// </summary>
+		private bool WaitIntroDelay(CueSource cue, CancellationToken ct)
+		{
+			var delay = settings.CueIntroDelaySeconds;
+			if (delay <= 0 || !cue.HasIntro)
+				return true;
+			var wallDeadline = DateTime.UtcNow.AddSeconds(delay + 60);
+			while (!ct.IsCancellationRequested)
+			{
+				if (!cue.HasIntro || cue.IntroFinished || cue.IntroPlayedSeconds >= delay)
+					return true;
+				if (playManager.IsPlaying && player.Paused)
+				{
+					Log.Info("FeedlineNews: 音乐被暂停，中止播报会话");
+					return false;
+				}
+				if (!sink.Active)
+				{
+					Log.Info("FeedlineNews: bot 当前不发送语音，中止播报会话");
+					return false;
+				}
+				if (!IsMixed(cue))
+				{
+					Log.Info("FeedlineNews: 背景提示音被移出混音，中止播报会话");
+					return false;
+				}
+				if (player.Paused && !playManager.IsPlaying)
+					player.Paused = false;
+				if (DateTime.UtcNow >= wallDeadline)
+				{
+					Log.Warn("FeedlineNews: 等待片头提示音超时，直接开始朗读");
+					return true;
+				}
+				Thread.Sleep(50);
+			}
+			return false;
+		}
+
+		/// <summary>全部朗读结束后，等背景提示音播完（当前循环点接片尾）。</summary>
+		private void WaitCueCompletion(CueSource cue, CancellationToken ct)
+		{
+			var deadline = DateTime.UtcNow.AddSeconds(120);
+			while (!ct.IsCancellationRequested)
+			{
+				if (cue.Completion.Task.IsCompleted || cue.Completion.Task.Wait(250))
+					return;
+				if (DateTime.UtcNow >= deadline)
+				{
+					Log.Warn("FeedlineNews: 等待片尾提示音超时");
+					return;
+				}
+				// 提示音被外部移出混音（例如独自过久 StopTransientSources）时直接结束。
+				if (!sink.Active || (playManager.IsPlaying && player.Paused) || !IsMixed(cue))
+					return;
+			}
+		}
+
+		/// <summary>音源是否仍在混音管线里（被 StopTransientSources 移除后不再等待）。</summary>
+		private bool IsMixed(IAudioPassiveProducer producer)
+		{
+			foreach (var p in player.MergePipe.GetLiveProducers())
+			{
+				if (ReferenceEquals(p, producer))
+					return true;
+			}
+			return false;
 		}
 
 		/// <summary>
@@ -698,36 +915,26 @@ namespace FeedlineNews
 			}
 		}
 
-		private void ProcessAnnouncement(Announcement ann, CancellationToken ct)
+		private bool PlayAnnouncement(Announcement ann, string voice, CueSource cue, ref bool introDelayDone, CancellationToken ct)
 		{
 			if (!sink.Active)
 			{
-				Log.Info("FeedlineNews: bot 当前不发送语音，跳过 [{0}] {1}",
+				Log.Info("FeedlineNews: bot 当前不发送语音，中止会话 [{0}] {1}",
 					ann.SourceName, Short(ann.Title, 40));
-				return;
-			}
-			// 频道内没有其他人时不播报：避免对空气合成、消耗 TTS 额度并压低正在播放的音乐。
-			if (!HasOtherClientInOwnChannel())
-			{
-				Log.Info("FeedlineNews: 频道内没有其他用户，跳过 [{0}] {1}",
-					ann.SourceName, Short(ann.Title, 40));
-				return;
+				return false;
 			}
 			// 用户手动暂停音乐时不强播，避免覆盖用户的暂停意图；下一条继续尝试。
 			if (playManager.IsPlaying && player.Paused)
 			{
-				Log.Info("FeedlineNews: 音乐处于暂停状态，跳过 [{0}] {1}",
+				Log.Info("FeedlineNews: 音乐处于暂停状态，中止会话 [{0}] {1}",
 					ann.SourceName, Short(ann.Title, 40));
-				return;
+				return false;
 			}
 
-			var voice = settings.Voice;
 			var input = Path.Combine(Path.GetTempPath(),
 				"feedline-news-" + Guid.NewGuid().ToString("N") + ".tts");
 			Process? ffmpeg = null;
 			NewsSource? source = null;
-			var holder = new object();
-			var held = false;
 			try
 			{
 				var t0 = DateTime.UtcNow;
@@ -735,19 +942,27 @@ namespace FeedlineNews
 				{
 					Log.Warn("FeedlineNews: TTS 合成失败，跳过 [{0}] {1}",
 						ann.SourceName, Short(ann.Title, 40));
-					return;
+					return !ct.IsCancellationRequested;
 				}
 				if (ct.IsCancellationRequested)
-					return;
+					return false;
 				var audioSeconds = AudioDurationSeconds(input, isWav);
 				if (audioSeconds <= 0)
 					audioSeconds = 3.0;
 
 				if (playManager.IsPlaying && player.Paused)
 				{
-					Log.Info("FeedlineNews: 合成期间音乐被暂停，跳过 [{0}] {1}",
+					Log.Info("FeedlineNews: 合成期间音乐被暂停，中止会话 [{0}] {1}",
 						ann.SourceName, Short(ann.Title, 40));
-					return;
+					return false;
+				}
+
+				// 第一条先合成完，再等片头那 13 秒：合成耗时与提示音播放重叠。
+				if (!introDelayDone)
+				{
+					if (!WaitIntroDelay(cue, ct))
+						return false;
+					introDelayDone = true;
 				}
 
 				ffmpeg = StartFfmpeg(input, isWav);
@@ -756,18 +971,16 @@ namespace FeedlineNews
 				var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 				source = new NewsSource(ffmpeg.StandardOutput.BaseStream, gain,
 					() => done.TrySetResult(true));
-				var musicOn = playManager.IsPlaying;
 
 				player.MergePipe.Add(source);
-				player.HoldTimePipeActive(holder, musicOn);
-				player.HoldMusicDucked(holder, settings.DuckMusicFactor);
-				held = true;
+				// 人声开始朗读时压低背景提示音（片头/循环/片尾），读完在 finally 里恢复。
+				cue.SetSpeechDucked(true);
 
-				Log.Info("FeedlineNews: 新闻播报 [{0}]「{1}」（语音 {2}，音量 {3:0.#}，时长 {4:0.#}s，{5}）",
-					ann.SourceName, Short(ann.Title, 60), voice, volume, audioSeconds,
-					musicOn ? "与音乐混音，音乐压低" : "当前无音乐");
+				Log.Info("FeedlineNews: 新闻播报 [{0}]「{1}」（语音 {2}，音量 {3:0.#}，时长 {4:0.#}s）",
+					ann.SourceName, Short(ann.Title, 60), voice, volume, audioSeconds);
 
 				var deadline = DateTime.UtcNow.AddSeconds(audioSeconds + 30);
+				var aborted = false;
 				while (!done.Task.IsCompleted && !ct.IsCancellationRequested)
 				{
 					if (done.Task.Wait(250))
@@ -775,14 +988,23 @@ namespace FeedlineNews
 					if (DateTime.UtcNow >= deadline)
 					{
 						Log.Warn("FeedlineNews: 播报超时 [{0}] {1}", ann.SourceName, Short(ann.Title, 40));
+						aborted = true;
 						break;
 					}
 					if (player.Paused && !playManager.IsPlaying)
 						player.Paused = false;
 					else if (player.Paused && playManager.IsPlaying)
 					{
-						Log.Info("FeedlineNews: 音乐被暂停，中止本条 [{0}] {1}",
+						Log.Info("FeedlineNews: 音乐被暂停，中止会话 [{0}] {1}",
 							ann.SourceName, Short(ann.Title, 40));
+						aborted = true;
+						break;
+					}
+					else if (!IsMixed(source))
+					{
+						Log.Info("FeedlineNews: 音源被移出混音，中止会话 [{0}] {1}",
+							ann.SourceName, Short(ann.Title, 40));
+						aborted = true;
 						break;
 					}
 				}
@@ -793,10 +1015,14 @@ namespace FeedlineNews
 						Short(ann.Title, 60), (DateTime.UtcNow - t0).TotalSeconds,
 						source.Consumed, source.Produced);
 				}
+				if (aborted || ct.IsCancellationRequested)
+					return false;
+				return true;
 			}
 			catch (Exception ex)
 			{
 				Log.Warn(ex, "FeedlineNews: 播报异常 [{0}] {1}", ann.SourceName, Short(ann.Title, 40));
+				return !ct.IsCancellationRequested;
 			}
 			finally
 			{
@@ -804,11 +1030,6 @@ namespace FeedlineNews
 				{
 					try { player.MergePipe.Remove(source); } catch { }
 					try { source.Dispose(); } catch { }
-				}
-				if (held)
-				{
-					try { player.ReleaseMusicDucked(holder); } catch { }
-					try { player.ReleaseTimePipeActive(holder, playManager.IsPlaying); } catch { }
 				}
 				if (ffmpeg != null)
 				{
@@ -1086,6 +1307,349 @@ namespace FeedlineNews
 			return text.Length <= max ? text : text.Substring(0, Math.Max(0, max - 1)) + "…";
 		}
 
+		/// <summary>对 16bit PCM 逐采样乘 gain（CueSource 与 NewsSource 共用）。</summary>
+		private static void ApplyGain(byte[] src, int srcOffset, byte[] dst, int dstOffset, int count, float gain)
+		{
+			if (Math.Abs(gain - 1f) < 0.001f)
+			{
+				Buffer.BlockCopy(src, srcOffset, dst, dstOffset, count);
+				return;
+			}
+			for (var i = 0; i + 1 < count; i += 2)
+			{
+				var sample = (short)(src[srcOffset + i] | (src[srcOffset + i + 1] << 8));
+				var value = (int)(sample * gain);
+				if (value > short.MaxValue) value = short.MaxValue;
+				else if (value < short.MinValue) value = short.MinValue;
+				dst[dstOffset + i] = (byte)value;
+				dst[dstOffset + i + 1] = (byte)(value >> 8);
+			}
+		}
+
+		// ── 片头 / 循环 / 片尾提示音（预解码 PCM 缓存 + 状态机音源） ───────
+
+		private void EnsureCuesLoaded()
+		{
+			lock (cueLoadLock)
+			{
+				lock (cueLock)
+				{
+					if (cueReady)
+						return;
+				}
+				var intro = DecodeCue(settings.CueIntro, "片头");
+				var loop = DecodeCue(settings.CueLoop, "循环");
+				var outro = DecodeCue(settings.CueOutro, "片尾");
+				lock (cueLock)
+				{
+					cueIntroPcm = intro;
+					cueLoopPcm = loop;
+					cueOutroPcm = outro;
+					cueReady = true;
+				}
+				Log.Info("FeedlineNews: 背景提示音已就绪（片头 {0}，循环 {1}，片尾 {2}）",
+					intro != null ? "已加载" : "缺失",
+					loop != null ? "已加载" : "缺失",
+					outro != null ? "已加载" : "缺失");
+			}
+		}
+
+		private readonly object cueLoadLock = new object();
+
+		/// <summary>把 mp3/wav 提示音用 ffmpeg 解码成 48kHz/16bit/立体声 PCM；失败记 WARN 返回 null。</summary>
+		private byte[]? DecodeCue(string path, string label)
+		{
+			try
+			{
+				if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+				{
+					Log.Warn("FeedlineNews: {0}提示音不存在：{1}", label, path);
+					return null;
+				}
+				var psi = new ProcessStartInfo
+				{
+					FileName = ffmpegPath,
+					RedirectStandardOutput = true,
+					RedirectStandardError = true,
+					UseShellExecute = false,
+					CreateNoWindow = true,
+				};
+				psi.ArgumentList.Add("-hide_banner");
+				psi.ArgumentList.Add("-loglevel");
+				psi.ArgumentList.Add("error");
+				psi.ArgumentList.Add("-i");
+				psi.ArgumentList.Add(path);
+				foreach (var arg in new[] { "-ac", "2", "-ar", "48000", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1" })
+					psi.ArgumentList.Add(arg);
+				using var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+				proc.ErrorDataReceived += (s, e) =>
+				{
+					if (!string.IsNullOrEmpty(e.Data))
+						Log.Debug("FeedlineNews cue ffmpeg: {0}", e.Data);
+				};
+				if (!proc.Start())
+					throw new InvalidOperationException("无法启动 ffmpeg。");
+				proc.BeginErrorReadLine();
+				using var ms = new MemoryStream();
+				var buf = new byte[ReadChunk];
+				int read;
+				while ((read = proc.StandardOutput.BaseStream.Read(buf, 0, buf.Length)) > 0)
+					ms.Write(buf, 0, read);
+				try { proc.WaitForExit(5000); } catch { }
+				var pcm = ms.ToArray();
+				var frames = pcm.Length / PcmFrameBytes;
+				if (frames <= 0)
+				{
+					Log.Warn("FeedlineNews: {0}提示音解码为空：{1}", label, path);
+					return null;
+				}
+				if (frames * PcmFrameBytes != pcm.Length)
+					Array.Resize(ref pcm, frames * PcmFrameBytes);
+				Log.Info("FeedlineNews: 已载入{0}提示音 {1}（{2:0.#}s）",
+					label, path, pcm.Length / (double)PcmBytesPerSecond);
+				return pcm;
+			}
+			catch (Exception ex)
+			{
+				Log.Warn(ex, "FeedlineNews: 载入{0}提示音失败：{1}", label, path);
+				return null;
+			}
+		}
+
+		/// <summary>
+		/// 背景提示音音源：片头 →（内容够长）循环 → 下一个循环点接片尾。
+		/// 朗读结束后调用 MarkSpeakingDone()；若当时仍在片头/循环中，
+		/// 会在片头结束（无循环）或下一个循环点切入片尾。
+		/// 与 NewsSource 一样是非阻塞 IAudioPassiveProducer，可并入手 MergePipe。
+		/// </summary>
+		private sealed class CueSource : IAudioPassiveProducer, IDisposable
+		{
+			private enum Stage { Intro, Loop, Outro, Waiting, Done }
+
+			private readonly byte[]? intro;
+			private readonly byte[]? loop;
+			private readonly byte[]? outro;
+			private readonly float gain;
+			private readonly float speechDuckFactor;
+			// 朗读结束、提示音回到原音量时的线性淡入采样数：500ms @ 48kHz 立体声（每 short 一个样本）。
+			private const long SpeechUnduckFadeSamples = 48000L;
+			private float speechGain = 1f;
+			private float speechTarget = 1f;
+			private long speechRampRemaining;
+			private float speechRampStep;
+			private readonly object sync = new object();
+			private readonly TaskCompletionSource<bool> completion =
+				new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+			private Stage stage;
+			private int pos;
+			private long consumed;
+			private long introConsumed;
+			private int speakingDone;
+			private volatile bool disposed;
+
+			public CueSource(byte[]? intro, byte[]? loop, byte[]? outro, float gain, float speechDuckFactor)
+			{
+				this.intro = intro != null && intro.Length >= PcmFrameBytes ? intro : null;
+				this.loop = loop != null && loop.Length >= PcmFrameBytes ? loop : null;
+				this.outro = outro != null && outro.Length >= PcmFrameBytes ? outro : null;
+				this.gain = gain;
+				this.speechDuckFactor = speechDuckFactor > 0f && speechDuckFactor <= 1f ? speechDuckFactor : 1f;
+				stage = this.intro != null ? Stage.Intro
+					: this.loop != null ? Stage.Loop
+					: this.outro != null ? Stage.Outro
+					: Stage.Done;
+				if (stage == Stage.Done)
+					completion.TrySetResult(true);
+			}
+
+			public bool HasIntro => intro != null;
+
+			/// <summary>片头已经播放的秒数（按已消费的 PCM 字节换算）。</summary>
+			public double IntroPlayedSeconds => Interlocked.Read(ref introConsumed) / (double)PcmBytesPerSecond;
+
+			/// <summary>片头是否已播完（或根本没有片头）。</summary>
+			public bool IntroFinished
+			{
+				get { lock (sync) return intro == null || stage != Stage.Intro; }
+			}
+
+			public TaskCompletionSource<bool> Completion => completion;
+
+			public void MarkSpeakingDone() => Interlocked.Exchange(ref speakingDone, 1);
+
+			/// <summary>人声朗读期间压低提示音；读完线性恢复。</summary>
+			public void SetSpeechDucked(bool ducked)
+			{
+				lock (sync)
+				{
+					if (ducked)
+					{
+						// 压低立即生效（与音乐 duck 一致），并取消进行中的恢复渐变。
+						speechGain = speechDuckFactor;
+						speechTarget = speechDuckFactor;
+						speechRampRemaining = 0;
+						speechRampStep = 0f;
+						return;
+					}
+					if (Math.Abs(speechGain - 1f) < 1e-4f)
+					{
+						speechGain = 1f;
+						speechTarget = 1f;
+						speechRampRemaining = 0;
+						speechRampStep = 0f;
+						return;
+					}
+					// 已经在恢复途中就不重启渐变，避免反复调用把淡入拉长。
+					if (speechRampRemaining > 0 && speechTarget >= 1f)
+						return;
+					speechTarget = 1f;
+					speechRampRemaining = SpeechUnduckFadeSamples;
+					speechRampStep = (1f - speechGain) / SpeechUnduckFadeSamples;
+				}
+			}
+
+			/// <summary>按当前 speechGain（可能处于线性恢复中）缩放并混入输出。</summary>
+			private void ApplyCueGain(byte[] src, int srcOffset, byte[] dst, int dstOffset, int count)
+			{
+				if (speechRampRemaining <= 0)
+				{
+					ApplyGain(src, srcOffset, dst, dstOffset, count, gain * speechGain);
+					return;
+				}
+				var samples = count / 2;
+				for (var i = 0; i < samples; i++)
+				{
+					var sample = (short)(src[srcOffset + i * 2] | (src[srcOffset + i * 2 + 1] << 8));
+					var value = (int)(sample * (gain * speechGain));
+					if (value > short.MaxValue) value = short.MaxValue;
+					else if (value < short.MinValue) value = short.MinValue;
+					dst[dstOffset + i * 2] = (byte)value;
+					dst[dstOffset + i * 2 + 1] = (byte)(value >> 8);
+					if (speechRampRemaining > 0)
+					{
+						speechGain += speechRampStep;
+						speechRampRemaining--;
+						if (speechRampRemaining == 0)
+						{
+							speechGain = speechTarget;
+							speechRampStep = 0f;
+						}
+					}
+				}
+			}
+
+			public int Read(byte[] buffer, int offset, int length, out Meta? meta)
+			{
+				meta = null;
+				if (disposed || length < PcmFrameBytes)
+					return 0;
+				lock (sync)
+				{
+					while (true)
+					{
+						switch (stage)
+						{
+						case Stage.Intro:
+						{
+							var pcm = intro!;
+							var take = AlignTake(pcm.Length - pos, length);
+							if (take <= 0)
+							{
+								pos = 0;
+								if (speakingDone != 0)
+									stage = outro != null ? Stage.Outro : Stage.Done;
+								else if (loop != null)
+									stage = Stage.Loop;
+								else
+									stage = Stage.Waiting;
+								if (stage == Stage.Done)
+									Complete();
+								continue;
+							}
+							ApplyCueGain(pcm, pos, buffer, offset, take);
+							pos += take;
+							consumed += take;
+							Interlocked.Add(ref introConsumed, take);
+							return take;
+						}
+						case Stage.Loop:
+						{
+							var pcm = loop!;
+							var take = AlignTake(pcm.Length - pos, length);
+							if (take <= 0)
+							{
+								// 到达循环点：已读完则接片尾，否则从头开始下一轮循环。
+								if (speakingDone != 0)
+								{
+									pos = 0;
+									stage = outro != null ? Stage.Outro : Stage.Done;
+									if (stage == Stage.Done)
+										Complete();
+								}
+								else
+								{
+									pos = 0;
+								}
+								continue;
+							}
+							ApplyCueGain(pcm, pos, buffer, offset, take);
+							pos += take;
+							consumed += take;
+							return take;
+						}
+						case Stage.Outro:
+						{
+							var pcm = outro!;
+							var take = AlignTake(pcm.Length - pos, length);
+							if (take <= 0)
+							{
+								stage = Stage.Done;
+								Complete();
+								return 0;
+							}
+							ApplyCueGain(pcm, pos, buffer, offset, take);
+							pos += take;
+							consumed += take;
+							return take;
+						}
+						case Stage.Waiting:
+						{
+							if (speakingDone != 0)
+							{
+								pos = 0;
+								stage = outro != null ? Stage.Outro : Stage.Done;
+								if (stage == Stage.Done)
+									Complete();
+								continue;
+							}
+							return 0;
+						}
+						default:
+							return 0;
+						}
+					}
+				}
+			}
+
+			private static int AlignTake(int available, int length)
+			{
+				var take = Math.Min(available, length);
+				return take - (take % PcmFrameBytes);
+			}
+
+			private void Complete()
+			{
+				stage = Stage.Done;
+				completion.TrySetResult(true);
+			}
+
+			public void Dispose()
+			{
+				disposed = true;
+				completion.TrySetResult(true);
+			}
+		}
+
 		// ── 非阻塞音源（与 ChatBridge TtsSource 同构） ─────────────────────
 
 		/// <summary>
@@ -1207,24 +1771,6 @@ namespace FeedlineNews
 				if (eof && Interlocked.Exchange(ref ended, 1) == 0)
 					onEnd();
 				return 0;
-			}
-
-			private static void ApplyGain(byte[] src, int srcOffset, byte[] dst, int dstOffset, int count, float gain)
-			{
-				if (Math.Abs(gain - 1f) < 0.001f)
-				{
-					Buffer.BlockCopy(src, srcOffset, dst, dstOffset, count);
-					return;
-				}
-				for (var i = 0; i + 1 < count; i += 2)
-				{
-					var sample = (short)(src[srcOffset + i] | (src[srcOffset + i + 1] << 8));
-					var value = (int)(sample * gain);
-					if (value > short.MaxValue) value = short.MaxValue;
-					else if (value < short.MinValue) value = short.MinValue;
-					dst[dstOffset + i] = (byte)value;
-					dst[dstOffset + i + 1] = (byte)(value >> 8);
-				}
 			}
 
 			public void Dispose()
