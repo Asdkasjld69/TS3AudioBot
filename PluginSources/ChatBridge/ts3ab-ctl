@@ -29,6 +29,8 @@
     ts3ab-ctl feedline notify_initial on|off
     ts3ab-ctl feedline refresh [all|<id>]
     ts3ab-ctl feedline sources       # 信源列表
+    ts3ab-ctl feedline add <id> <lang> <url> <名称...>   # 新增/更新自定义 RSS 源
+    ts3ab-ctl feedline remove <id>   # 删除自定义 RSS 源
     ts3ab-ctl feedline config [JSON] # 直接读写 feedline /config
     ts3ab-ctl help
 
@@ -48,7 +50,9 @@ ChatBridge.settings.json，重启 bot 后仍然生效。tts volume 不带数字�
 
 feedline 控制新闻服务 feedlined 的运行参数。interval 修改轮询间隔并写回
 /etc/feedline/config.json（重启后仍生效）；disable/enable 启停单个信源；
-notify_initial 控制首次抓取是否也播报；refresh 立即拉取一次。
+add 新增/修改自定义 RSS 源（id 用字母数字下划线，lang 如 zh/en/de，名称可含空格放最后），
+remove 删除自定义源（内置信源只能 disable）；notify_initial 控制首次抓取是否也播报；
+refresh 立即拉取一次。
 
 fx 控制总输出上的音频效果链（音乐与语音播报都经过）。可用模块：
 eq（8 段均衡）、pitch（变调，semitones ±12 半音，负低沉/正尖锐）、

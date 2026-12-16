@@ -192,8 +192,10 @@ namespace ChatBridge
 			"新闻播报服务 feedline 用 ts3ab-ctl feedline 控制：" +
 			"feedline status（状态）、feedline interval <秒>（轮询间隔，10-3600）、" +
 			"feedline disable <信源id> / feedline enable <信源id>、feedline notify_initial on|off、" +
-			"feedline refresh [信源id|all]、feedline sources（信源列表）。" +
-			"用户说新闻太频繁/太久没更新就调 interval；说某些源不想要就 disable。";
+			"feedline refresh [信源id|all]、feedline sources（信源列表）、" +
+			"feedline add <id> <lang> <url> <名称>（新增/更新自定义 RSS 源）、feedline remove <id>（删除自定义源）。" +
+			"用户说新闻太频繁/太久没更新就调 interval；说某些源不想要就 disable；" +
+			"要加新 RSS 源用 add（id 用字母数字下划线，lang 如 zh/en/de，url 必须以 http 开头）。";
 
 		// 私聊：一个 uid 一条会话，可以回答得完整一些。
 		// 记忆分区由 ts3ab-mem 按 .speaker 自动注入，模型不需要管分区名。
@@ -1417,7 +1419,7 @@ namespace ChatBridge
 					+ "send <目标> <内容>（目标可为昵称、#clientId 或 uid:...）\n"
 					+ "say [--voice stella|tide] <文本> | say stop（语音播报 / 打断）\n"
 					+ "fx [参数...]（音频效果链：fx help / fx preset / fx params / fx set ...）\n"
-					+ "feedline [status|interval <秒>|enable|disable <id>|notify_initial on|off|refresh [id|all]|sources]";
+					+ "feedline [status|interval <秒>|enable|disable <id>|notify_initial on|off|refresh [id|all]|sources|add <id> <lang> <url> <名称>|remove <id>]";
 
 			case "status":
 				return DescribeStatus();
@@ -1925,10 +1927,95 @@ namespace ChatBridge
 				return await FeedlinePost("/refresh?source=" + Uri.EscapeDataString(q), string.Empty).ConfigureAwait(false);
 			case "sources":
 				return await FeedlineGet("/sources").ConfigureAwait(false);
+			case "add":
+				return await FeedlineAddSource(rest).ConfigureAwait(false);
+			case "remove":
+				RequireArg("feedline remove", rest);
+				return await FeedlineRemoveSource(rest.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)[0]).ConfigureAwait(false);
 			default:
 				throw new InvalidOperationException(
-					"用法：feedline [status|interval [秒]|enable <源>|disable <源>|notify_initial on|off|refresh [源|all]|sources|config [JSON]]");
+					"用法：feedline [status|interval [秒]|enable <源>|disable <源>|notify_initial on|off|refresh [源|all]|sources|add <id> <lang> <url> <名称...>|remove <id>|config [JSON]]");
 			}
+		}
+
+		/// <summary>
+		/// 新增或更新一个自定义信源（upsert）。格式：add &lt;id&gt; &lt;lang&gt; &lt;url&gt; &lt;名称...&gt;
+		/// 名称是最后一段，可以含空格；不写名称时用 id 当名称。
+		/// 最终由 feedlined 校验并写回 /etc/feedline/config.json（原子替换）。
+		/// </summary>
+		private async Task<string> FeedlineAddSource(string rest)
+		{
+			var parts = (rest ?? string.Empty).Trim()
+				.Split(new[] { ' ', '\t' }, 4, StringSplitOptions.RemoveEmptyEntries);
+			if (parts.Length < 3)
+				throw new InvalidOperationException("用法：feedline add <id> <lang> <url> <名称...>");
+			var id = parts[0].Trim();
+			var lang = parts[1].Trim().ToLowerInvariant();
+			var url = parts[2].Trim();
+			var name = parts.Length >= 4 ? parts[3].Trim() : id;
+			if (name.Length == 0) name = id;
+
+			var cur = await FeedlineRequest(HttpMethod.Get, "/config", null).ConfigureAwait(false);
+			var cfg = JObject.Parse(cur)["config"] as JObject;
+			var list = new List<JObject>();
+			if (cfg?["custom_sources"] is JArray arr)
+			{
+				foreach (var it in arr)
+				{
+					if (it is JObject o)
+						list.Add(o);
+				}
+			}
+			var entry = new JObject
+			{
+				["id"] = id,
+				["name"] = name,
+				["lang"] = lang,
+				["url"] = url,
+			};
+			var existing = list.FindIndex(o => string.Equals(o["id"]?.ToString(), id, StringComparison.Ordinal));
+			if (existing >= 0)
+				list[existing] = entry;
+			else
+				list.Add(entry);
+
+			var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
+			{
+				["custom_sources"] = list,
+			});
+			return await FeedlinePatch(payload).ConfigureAwait(false);
+		}
+
+		/// <summary>删除一个自定义信源（内置信源只能 disable，不能删除）。</summary>
+		private async Task<string> FeedlineRemoveSource(string sourceId)
+		{
+			var cur = await FeedlineRequest(HttpMethod.Get, "/config", null).ConfigureAwait(false);
+			var cfg = JObject.Parse(cur)["config"] as JObject;
+			var list = new List<JObject>();
+			var found = false;
+			if (cfg?["custom_sources"] is JArray arr)
+			{
+				foreach (var it in arr)
+				{
+					if (it is JObject o)
+					{
+						if (string.Equals(o["id"]?.ToString(), sourceId, StringComparison.Ordinal))
+						{
+							found = true;
+							continue;
+						}
+						list.Add(o);
+					}
+				}
+			}
+			if (!found)
+				throw new InvalidOperationException(
+					"找不到自定义信源「" + sourceId + "」（内置信源不能删除，只能用 feedline disable 停用）");
+			var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
+			{
+				["custom_sources"] = list,
+			});
+			return "已删除自定义信源 " + sourceId + "。" + await FeedlinePatch(payload).ConfigureAwait(false);
 		}
 
 		private async Task<string> FeedlineSetDisabled(string sourceId, bool disabled)

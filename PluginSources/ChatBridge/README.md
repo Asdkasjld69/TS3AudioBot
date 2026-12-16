@@ -118,6 +118,8 @@ ts3ab-ctl feedline disable <id> | enable <id> # 启停单个信源（持久化�
 ts3ab-ctl feedline notify_initial on|off      # 首次抓取是否也播报
 ts3ab-ctl feedline refresh [all|<id>]         # 立即刷新
 ts3ab-ctl feedline sources                    # 信源列表
+ts3ab-ctl feedline add <id> <lang> <url> <名称...>  # 新增/更新自定义 RSS 源（持久化）
+ts3ab-ctl feedline remove <id>                # 删除自定义 RSS 源（内置信源只能 disable）
 ts3ab-ctl feedline config [JSON]              # 直接读写 feedlined /config
 ```
 
