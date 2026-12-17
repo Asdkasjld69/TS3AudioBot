@@ -119,12 +119,8 @@ namespace FeedlineNews
 		private readonly object volumeLock = new object();
 		private float cachedTtsVolume = 100f;
 
-		// 片头 / 循环 / 片尾提示音（按时段 → 曲目组预解码后的 PCM 缓存，整个插件生命周期只读共享）。
-		// key 为 时段名 → （曲目组列表，顺序与配置一致）。
-		private readonly object cueLock = new object();
-		private bool cueReady;
-		private readonly Dictionary<string, List<CueSet>> cueSlots = new Dictionary<string, List<CueSet>>(StringComparer.OrdinalIgnoreCase);
-
+		// 片头 / 循环 / 片尾提示音：每场播报按当前时段的曲目组（Intro/Loop/Outro 一组）
+		// 现解码，播完即释放 PCM，不跨播报常驻内存。
 		private sealed class CueSet
 		{
 			public byte[]? Intro;
@@ -161,12 +157,6 @@ namespace FeedlineNews
 			cts = new CancellationTokenSource();
 
 			StartHttpServer();
-
-			// 后台预解码片头/循环/片尾，第一场播报可以直接播放。
-			ThreadPool.QueueUserWorkItem(_ =>
-			{
-				try { EnsureCuesLoaded(); } catch { }
-			});
 
 			workerThread = new Thread(WorkerLoop)
 			{
@@ -857,24 +847,16 @@ namespace FeedlineNews
 				return;
 			}
 
-			EnsureCuesLoaded();
-			var cueSet = SelectCueSet(DateTime.UtcNow);
-			byte[]? introPcm;
-			byte[]? loopPcm;
-			byte[]? outroPcm;
-			lock (cueLock)
-			{
-				introPcm = cueSet?.Intro;
-				loopPcm = cueSet?.Loop;
-				outroPcm = cueSet?.Outro;
-			}
+			// 每场播报现解码当前时段曲目组（Intro/Loop/Outro 一组），播完在 finally 里释放。
+			var selected = SelectCueGroup(DateTime.UtcNow);
+			var cueSet = selected == null ? null : LoadCueSet(selected.Value.SlotName, selected.Value.Group);
 
 			var voice = settings.Voice;
 			var volume = ReadSharedTtsVolume();
 			var gain = AudioValues.HumanVolumeToFactor(volume);
 			var musicOn = playManager.IsPlaying;
 			var holder = new object();
-			var cue = new CueSource(introPcm, loopPcm, outroPcm, gain, settings.CueSpeechDuckFactor);
+			var cue = new CueSource(cueSet?.Intro, cueSet?.Loop, cueSet?.Outro, gain, settings.CueSpeechDuckFactor);
 			var cueHeld = false;
 			try
 			{
@@ -932,6 +914,7 @@ namespace FeedlineNews
 				try { cue.SetSpeechDucked(false); } catch { }
 				try { player.MergePipe.Remove(cue); } catch { }
 				try { cue.Dispose(); } catch { }
+				cueSet = null; // 释放本场提示音 PCM，交由 GC 回收
 				if (cueHeld)
 				{
 					try { player.ReleaseMusicDucked(holder); } catch { }
@@ -1500,61 +1483,17 @@ namespace FeedlineNews
 			}
 		}
 
-		// ── 片头 / 循环 / 片尾提示音（预解码 PCM 缓存 + 状态机音源） ───────
+		// ── 片头 / 循环 / 片尾提示音（按场现解码 + 状态机音源） ─────────────
 
-		private void EnsureCuesLoaded()
-		{
-			lock (cueLoadLock)
-			{
-				lock (cueLock)
-				{
-					if (cueReady)
-						return;
-				}
-				var loaded = new Dictionary<string, List<CueSet>>(StringComparer.OrdinalIgnoreCase);
-				foreach (var slot in settings.TimeSlots)
-				{
-					var slotName = string.IsNullOrWhiteSpace(slot.Name) ? "default" : slot.Name;
-					var sets = new List<CueSet>();
-					foreach (var group in slot.CueSets)
-					{
-						var name = string.IsNullOrWhiteSpace(group.Name) ? sets.Count.ToString(CultureInfo.InvariantCulture) : group.Name;
-						var label = slotName + "/" + name + " ";
-						var set = new CueSet
-						{
-							Intro = DecodeCue(group.Intro, label + "片头"),
-							Loop = DecodeCue(group.Loop, label + "循环"),
-							Outro = DecodeCue(group.Outro, label + "片尾"),
-						};
-						sets.Add(set);
-						Log.Info("FeedlineNews: 时段「{0}」曲目组「{1}」已就绪（片头 {2}，循环 {3}，片尾 {4}）",
-							slotName,
-							name,
-							set.Intro != null ? "已加载" : "缺失",
-							set.Loop != null ? "已加载" : "缺失",
-							set.Outro != null ? "已加载" : "缺失");
-					}
-					if (sets.Count > 0)
-						loaded[slotName] = sets;
-				}
-				lock (cueLock)
-				{
-					cueSlots.Clear();
-					foreach (var kv in loaded)
-						cueSlots[kv.Key] = kv.Value;
-					cueReady = true;
-				}
-			}
-		}
-
-		/// <summary>按北京时间选出生效时段的提示音组（时段内多组曲目时取第一组）；无法确定时退回第一个时段。</summary>
-		private CueSet? SelectCueSet(DateTime utcNow)
+		/// <summary>按北京时间选出生效时段的第一个曲目组（Intro/Loop/Outro 一组）；无法确定时退回第一个时段。</summary>
+		private (string SlotName, CueSetSettings Group)? SelectCueGroup(DateTime utcNow)
 		{
 			var slots = settings.TimeSlots;
 			if (slots.Count == 0)
 				return null;
 			var beijing = DateTime.SpecifyKind(utcNow + BeijingOffset, DateTimeKind.Unspecified);
 			var nowTs = beijing.TimeOfDay;
+			TimeSlotSettings? chosen = null;
 			foreach (var s in slots)
 			{
 				if (string.IsNullOrWhiteSpace(s.StartTime) || string.IsNullOrWhiteSpace(s.EndTime))
@@ -1562,26 +1501,48 @@ namespace FeedlineNews
 				if (!TryParseClock(s.StartTime, out var start) || !TryParseClock(s.EndTime, out var end))
 					continue;
 				if (InWindow(nowTs, start, end))
-					return PickCueFromSlot(s);
+				{
+					chosen = s;
+					break;
+				}
 			}
 			// 没有命中任何时间窗：优先使用第一个无时间窗（全天）的时段，否则第一个时段。
-			foreach (var s in slots)
+			if (chosen == null)
 			{
-				if (string.IsNullOrWhiteSpace(s.StartTime) && string.IsNullOrWhiteSpace(s.EndTime))
-					return PickCueFromSlot(s);
+				foreach (var s in slots)
+				{
+					if (string.IsNullOrWhiteSpace(s.StartTime) && string.IsNullOrWhiteSpace(s.EndTime))
+					{
+						chosen = s;
+						break;
+					}
+				}
 			}
-			return PickCueFromSlot(slots[0]);
+			chosen ??= slots[0];
+			if (chosen.CueSets == null || chosen.CueSets.Count == 0)
+				return null;
+			var slotName = string.IsNullOrWhiteSpace(chosen.Name) ? "default" : chosen.Name;
+			return (slotName, chosen.CueSets[0]);
 		}
 
-		private CueSet? PickCueFromSlot(TimeSlotSettings slot)
+		/// <summary>把当前曲目组的 Intro/Loop/Outro 现解码成 PCM；本场播报结束后丢弃。</summary>
+		private CueSet LoadCueSet(string slotName, CueSetSettings group)
 		{
-			var slotName = string.IsNullOrWhiteSpace(slot.Name) ? "default" : slot.Name;
-			lock (cueLock)
+			var name = string.IsNullOrWhiteSpace(group.Name) ? "0" : group.Name;
+			var label = slotName + "/" + name + " ";
+			var set = new CueSet
 			{
-				if (!cueSlots.TryGetValue(slotName, out var sets) || sets.Count == 0)
-					return null;
-				return sets[0];
-			}
+				Intro = DecodeCue(group.Intro, label + "片头"),
+				Loop = DecodeCue(group.Loop, label + "循环"),
+				Outro = DecodeCue(group.Outro, label + "片尾"),
+			};
+			Log.Info("FeedlineNews: 时段「{0}」曲目组「{1}」已加载（片头 {2}，循环 {3}，片尾 {4}）",
+				slotName,
+				name,
+				set.Intro != null ? "已加载" : "缺失",
+				set.Loop != null ? "已加载" : "缺失",
+				set.Outro != null ? "已加载" : "缺失");
+			return set;
 		}
 
 		private static bool TryParseClock(string text, out TimeSpan time)
@@ -1607,8 +1568,6 @@ namespace FeedlineNews
 			// 跨午夜：end（如 06:00）之后到 start（如 21:00）之前属于白天。
 			return now >= start || now < end;
 		}
-
-		private readonly object cueLoadLock = new object();
 
 		/// <summary>把 mp3/wav 提示音用 ffmpeg 解码成 48kHz/16bit/立体声 PCM；失败记 WARN 返回 null。</summary>
 		private byte[]? DecodeCue(string path, string label)
@@ -1680,9 +1639,9 @@ namespace FeedlineNews
 		{
 			private enum Stage { Intro, Loop, Outro, Crossfade, Waiting, Done }
 
-			private readonly byte[]? intro;
-			private readonly byte[]? loop;
-			private readonly byte[]? outro;
+			private byte[]? intro;
+			private byte[]? loop;
+			private byte[]? outro;
 			private readonly float gain;
 			private readonly float speechDuckFactor;
 			// 提示音音量线性渐变采样数：500ms @ 48kHz 立体声（每 short 一个样本）。
@@ -1890,6 +1849,8 @@ namespace FeedlineNews
 					return 0;
 				lock (sync)
 				{
+					if (disposed)
+						return 0;
 					if (outroFadeRequested)
 					{
 						if (stage == Stage.Intro || stage == Stage.Loop)
@@ -2148,7 +2109,15 @@ namespace FeedlineNews
 
 			public void Dispose()
 			{
-				disposed = true;
+				lock (sync)
+				{
+					disposed = true;
+					intro = null;
+					loop = null;
+					outro = null;
+					fadeFromPcm = null;
+					fadeToPcm = null;
+				}
 				completion.TrySetResult(true);
 			}
 		}

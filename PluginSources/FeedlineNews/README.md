@@ -100,8 +100,9 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
   - `24:00–06:00` `night`：`LateNewsBed`（`/mystorage/audio/Late_News_Bed_{intro,loop,outro}.mp3`）
 - 每次触发新闻播报时先播片头，`CueIntroDelaySeconds`（默认 12 秒）后开始朗读第一条；
   朗读内容比片头长则随后接入循环；最后一条朗读结束前约 0.5 秒不等循环点，直接与片尾做 0.5 秒
-  交叉淡入；若朗读在片头内就结束，则片头播完直接接片尾（不循环）。提示音用 ffmpeg
-  预解码成 48kHz/16bit/立体声 PCM 缓存在内存，与音乐及 TTS 共享同一份 `TtsVolume` 音量，
+  交叉淡入；若朗读在片头内就结束，则片头播完直接接片尾（不循环）。提示音在每场播报时
+  用 ffmpeg 现解码成 48kHz/16bit/立体声 PCM（Intro/Loop/Outro 一组），播完即释放，
+  不跨播报常驻内存；与音乐及 TTS 共享同一份 `TtsVolume` 音量，
   同样压低音乐；提示音文件缺失时仅记 WARN，朗读照常进行。
 
 - `Token` 为空时，自动从 `/etc/feedline/config.json` 里指向本监听地址的 hook
