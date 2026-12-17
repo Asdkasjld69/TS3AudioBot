@@ -25,6 +25,7 @@
     ts3ab-ctl newscue [list [slot]]  # 查看新闻播报配乐曲组与下一场曲目
     ts3ab-ctl newscue add <slot> <name> <intro> <loop> <outro>  # 追加一组配乐（持久化）
     ts3ab-ctl newscue remove <slot> <name|序号>                 # 删除一组配乐（持久化）
+    ts3ab-ctl newscue voice <slot> <stella|tide|inherit>       # 设置时段朗读音色（持久化）
     ts3ab-ctl feedline status        # feedline 新闻服务状态
     ts3ab-ctl feedline interval 60   # 设置轮询间隔（10-3600 秒，持久化）
     ts3ab-ctl feedline disable <id>  # 停用某个信源
@@ -69,8 +70,9 @@ master（主增益）、limiter（限幅）。先用 `fx params` 看参数名与
 newscue 管理新闻播报的配乐（片头/循环/片尾曲组），每个时段有多组时，
 同一时段内每场播报按数组顺序循环下一组（1→2→…→1）。
 list 查看各时段曲组与下一场将用哪一组；add 追加一组（三个音频路径必须已存在）；
-remove 按曲组名或序号删除（至少保留一组）。改动立即生效并写回插件的
-FeedlineNews.settings.json，重启后仍保留；参数里不能含空格。
+remove 按曲组名或序号删除（至少保留一组）。voice <slot> <stella|tide|inherit>
+设置该时段朗读音色（stella 女声，tide 男声，inherit 继承全局 Voice）。
+改动立即生效并写回插件的 FeedlineNews.settings.json，重启后仍保留；参数里不能含空格。
 
 send 的目标可以是昵称、#clientId 或 uid:<uid>；带空格的昵称用双引号包起来。
 正文不做任何转义、截断或过滤。用 "-" 从 stdin 读取时，空白与换行原样保留；

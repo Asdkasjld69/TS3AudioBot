@@ -264,6 +264,7 @@ namespace FeedlineNews
 					Name = "morning",
 					StartTime = DefaultMorningStart,
 					EndTime = DefaultMorningEnd,
+					Voice = "tide",
 					CueSets = { BreakingNewsSet() },
 				},
 				new TimeSlotSettings
@@ -278,6 +279,7 @@ namespace FeedlineNews
 					Name = "evening",
 					StartTime = DefaultEveningStart,
 					EndTime = DefaultEveningEnd,
+					Voice = "tide",
 					CueSets = { NightNewsSet() },
 				},
 				new TimeSlotSettings
@@ -298,6 +300,8 @@ namespace FeedlineNews
 			public string StartTime { get; set; } = string.Empty;
 			/// <summary>生效结束时间（北京时间 HH:mm），可跨午夜（如 18:00 → 00:00）。</summary>
 			public string EndTime { get; set; } = string.Empty;
+			/// <summary>该时段用的 TTS 音色；为空时继承全局 Voice。</summary>
+			public string Voice { get; set; } = string.Empty;
 			/// <summary>时段内曲目组列表：每项一组 Intro/Loop/Outro 三段落。</summary>
 			public List<CueSetSettings> CueSets { get; set; } = new List<CueSetSettings>();
 		}
@@ -365,6 +369,7 @@ namespace FeedlineNews
 							Name = slotName,
 							StartTime = (s.StartTime ?? string.Empty).Trim(),
 							EndTime = (s.EndTime ?? string.Empty).Trim(),
+							Voice = string.IsNullOrWhiteSpace(s.Voice) ? string.Empty : NormalizeVoice(s.Voice, out _),
 							CueSets = cueSets,
 						});
 					}
@@ -864,7 +869,9 @@ namespace FeedlineNews
 			var selected = SelectCueGroup(DateTime.UtcNow);
 			var cueSet = selected == null ? null : LoadCueSet(selected.Value.SlotName, selected.Value.Group);
 
-			var voice = settings.Voice;
+			var voice = selected == null || string.IsNullOrWhiteSpace(selected.Value.Voice)
+				? settings.Voice
+				: selected.Value.Voice;
 			var volume = ReadSharedTtsVolume();
 			var gain = AudioValues.HumanVolumeToFactor(volume);
 			var musicOn = playManager.IsPlaying;
@@ -1502,7 +1509,7 @@ namespace FeedlineNews
 		/// 按北京时间选出生效时段，并在该时段的曲组数组里按顺序循环取下一组
 		/// （Intro/Loop/Outro 一组）；无法确定时退回第一个时段。
 		/// </summary>
-		private (string SlotName, CueSetSettings Group)? SelectCueGroup(DateTime utcNow)
+		private (string SlotName, CueSetSettings Group, string Voice)? SelectCueGroup(DateTime utcNow)
 		{
 			lock (settingsLock)
 			{
@@ -1563,7 +1570,7 @@ namespace FeedlineNews
 				Log.Info("FeedlineNews: 时段「{0}」按顺序循环到第 {1}/{2} 组曲目「{3}」",
 					slotName, index + 1, sets.Count,
 					string.IsNullOrWhiteSpace(group.Name) ? (index + 1).ToString(CultureInfo.InvariantCulture) : group.Name);
-				return (slotName, group);
+				return (slotName, group, chosen.Voice ?? string.Empty);
 			}
 		}
 
@@ -1601,6 +1608,7 @@ namespace FeedlineNews
 		[Usage("list [slot]", "列出指定时段（或全部时段）的配乐曲组。")]
 		[Usage("add <slot> <name> <intro> <loop> <outro>", "向时段追加一组配乐（三段落路径须为存在的文件），立即持久化。")]
 		[Usage("remove <slot> <name|序号>", "从时段删除一组配乐（至少保留一组），立即持久化。")]
+		[Usage("voice <slot> <stella|tide|inherit>", "设置该时段的朗读音色（inherit 继承全局 Voice），立即持久化。")]
 		public string CommandNewscue(params string[] args)
 		{
 			var a = args ?? Array.Empty<string>();
@@ -1622,15 +1630,48 @@ namespace FeedlineNews
 					throw new CommandException("用法：!newscue remove <slot> <name|序号>", CommandExceptionReason.CommandError);
 				return RemoveCueGroup(a[1].Trim(), a[2].Trim());
 
+			case "voice":
+				if (a.Length < 3)
+					throw new CommandException("用法：!newscue voice <slot> <stella|tide|inherit>", CommandExceptionReason.CommandError);
+				return SetSlotVoice(a[1].Trim(), a[2].Trim());
+
 			case "help":
 			case "?":
-				return "用法：!newscue [list [slot] | add <slot> <name> <intro> <loop> <outro> | remove <slot> <name|序号>]";
+				return "用法：!newscue [list [slot] | add <slot> <name> <intro> <loop> <outro> | remove <slot> <name|序号> | voice <slot> <stella|tide|inherit>]";
 
 			default:
 				throw new CommandException(
-					"用法：!newscue [list [slot] | add <slot> <name> <intro> <loop> <outro> | remove <slot> <name|序号>]",
+					"用法：!newscue [list [slot] | add <slot> <name> <intro> <loop> <outro> | remove <slot> <name|序号> | voice <slot> <stella|tide|inherit>]",
 					CommandExceptionReason.CommandError);
 			}
+		}
+
+		private string SetSlotVoice(string slotName, string voiceArg)
+		{
+			string stored;
+			string display;
+			if (voiceArg.Equals("inherit", StringComparison.OrdinalIgnoreCase))
+			{
+				stored = string.Empty;
+				display = "继承全局音色";
+			}
+			else
+			{
+				stored = NormalizeVoice(voiceArg, out var fellBack);
+				if (fellBack)
+					throw new CommandException("未知音色：「" + voiceArg + "」（可用 stella / tide / inherit）", CommandExceptionReason.CommandError);
+				display = stored;
+			}
+			string message;
+			lock (settingsLock)
+			{
+				var slot = FindSlotLocked(slotName);
+				if (slot == null)
+					throw new CommandException("没有这个时段：「" + slotName + "」", CommandExceptionReason.CommandError);
+				slot.Voice = stored;
+				message = "时段「" + SlotNameOf(slot) + "」的朗读音色已设为 " + display + "。";
+			}
+			return SaveSettings() ? message : message + "但写入设置文件失败，重启后会丢失。";
 		}
 
 		private string DescribeCueSlots(string? slotFilter)
@@ -1658,8 +1699,9 @@ namespace FeedlineNews
 					var window = string.IsNullOrWhiteSpace(slot.StartTime) && string.IsNullOrWhiteSpace(slot.EndTime)
 						? "全天"
 						: slot.StartTime + "–" + slot.EndTime;
+					var slotVoice = string.IsNullOrWhiteSpace(slot.Voice) ? "继承" : slot.Voice;
 					sb.Append("时段 ").Append(slotName).Append("（").Append(window).Append("，")
-						.Append(slot.CueSets?.Count ?? 0).Append(" 组）：");
+						.Append(slotVoice).Append("，").Append(slot.CueSets?.Count ?? 0).Append(" 组）：");
 					if (slot.CueSets == null || slot.CueSets.Count == 0)
 					{
 						sb.Append("（空）");

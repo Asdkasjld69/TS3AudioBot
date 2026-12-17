@@ -202,6 +202,7 @@ namespace ChatBridge
 			"newscue 或 newscue list [时段] 查看各时段曲组（同一时段内每场播报按数组顺序循环下一组），" +
 			"newscue add <时段> <曲组名> <片头路径> <循环路径> <片尾路径> 追加一组（三个路径须是存在的音频文件），" +
 			"newscue remove <时段> <曲组名|序号> 删除一组（至少保留一组）。" +
+			"newscue voice <时段> <stella|tide|inherit> 设置该时段的朗读音色（stella 女声 / tide 男声 / inherit 继承全局；当前 morning、evening 为男声 tide）。" +
 			"时段名为 morning/midday/evening/night 等 settings 里的名称；改动立即生效并持久化，参数不能含空格。";
 
 		// 私聊：一个 uid 一条会话，可以回答得完整一些。
@@ -1426,7 +1427,7 @@ namespace ChatBridge
 					+ "send <目标> <内容>（目标可为昵称、#clientId 或 uid:...）\n"
 					+ "say [--voice stella|tide] <文本> | say stop（语音播报 / 打断）\n"
 					+ "fx [参数...]（音频效果链：fx help / fx preset / fx params / fx set ...）\n"
-					+ "newscue [list [slot]|add <slot> <name> <intro> <loop> <outro>|remove <slot> <name|序号>]（新闻播报配乐曲组，持久化）\n"
+					+ "newscue [list [slot]|add <slot> <name> <intro> <loop> <outro>|remove <slot> <name|序号>|voice <slot> <stella|tide|inherit>]（新闻播报配乐/音色，持久化）\n"
 					+ "feedline [status|interval <秒>|enable|disable <id>|notify_initial on|off|refresh [id|all]|sources|items [id|all] [数量]|add <id> <lang> <url> <名称>|remove <id>]";
 
 			case "status":

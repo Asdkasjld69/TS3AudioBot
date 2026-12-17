@@ -115,6 +115,7 @@ ts3ab-ctl fx reset                            # 恢复默认参数
 ts3ab-ctl newscue [list [时段]]               # 查看新闻播报配乐曲组与下一场曲目
 ts3ab-ctl newscue add <时段> <曲组名> <片头> <循环> <片尾>   # 追加一组（持久化）
 ts3ab-ctl newscue remove <时段> <曲组名|序号>              # 删除一组（持久化）
+ts3ab-ctl newscue voice <时段> <stella|tide|inherit>       # 设置时段朗读音色（持久化）
 ts3ab-ctl feedline status                     # feedline 新闻服务状态
 ts3ab-ctl feedline interval 60                # 新闻轮询间隔（10-3600 秒，持久化）
 ts3ab-ctl feedline disable <id> | enable <id> # 启停单个信源（持久化）

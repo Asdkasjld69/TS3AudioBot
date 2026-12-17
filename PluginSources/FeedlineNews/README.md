@@ -36,6 +36,7 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
       "Name": "morning",
       "StartTime": "06:00",
       "EndTime": "12:00",
+      "Voice": "tide",
       "CueSets": [
         {
           "Name": "BreakingNewsBrief",
@@ -62,6 +63,7 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
       "Name": "evening",
       "StartTime": "18:00",
       "EndTime": "00:00",
+      "Voice": "tide",
       "CueSets": [
         {
           "Name": "NightNewsBrief",
@@ -110,8 +112,11 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
   - `!newscue` / `!newscue list [slot]`：查看各时段曲组与下一场将使用的曲组
   - `!newscue add <slot> <name> <intro> <loop> <outro>`：向时段追加一组，三个音频路径须为已存在文件
   - `!newscue remove <slot> <name|序号>`：按名称或 1 起始序号删除一组（至少保留一组）
-  每次增删立即写回 `FeedlineNews.settings.json`（临时文件 + 替换），重启后仍保留；
+  - `!newscue voice <slot> <stella|tide|inherit>`：设置该时段的朗读音色（stella 女声 / tide 男声 / inherit 继承全局 `Voice`）
+  每次修改立即写回 `FeedlineNews.settings.json`（临时文件 + 替换），重启后仍保留；
   权限项为 `cmd.newscue`（已列在 `rights.toml` 的 Playing 规则中）。
+- 音色按时段：`TimeSlots[].Voice` 非空时优先于全局 `Voice`；默认时段音色：
+  `morning` 男声 `tide`、`evening` 男声 `tide`、`midday`/`night` 继承全局（`stella`）。
 - `Token` 为空时，自动从 `/etc/feedline/config.json` 里指向本监听地址的 hook
   的 `X-Bot-Token` 请求头继承 token。
 - `Voice` 为 DeepSeek TTS 音色：`stella`（女声，默认）或 `tide`（男声），也接受
