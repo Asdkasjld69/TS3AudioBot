@@ -31,29 +31,73 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
   "CueSpeechDuckFactor": 0.25,
   "MaxQueue": 50,
   "MaxTitleChars": 200,
-  "CueGroups": [
+  "TimeSlots": [
     {
-      "Name": "day",
-      "Intro": "/mystorage/audio/Breaking News Brief_intro.mp3",
-      "Loop": "/mystorage/audio/Breaking_News_Brief_loop.mp3",
-      "Outro": "/mystorage/audio/Breaking_News_Brief_outro.mp3"
+      "Name": "morning",
+      "StartTime": "06:00",
+      "EndTime": "12:00",
+      "CueSets": [
+        {
+          "Name": "BreakingNewsBrief",
+          "Intro": "/mystorage/audio/Breaking_News_Brief_intro.mp3",
+          "Loop": "/mystorage/audio/Breaking_News_Brief_loop.mp3",
+          "Outro": "/mystorage/audio/Breaking_News_Brief_outro.mp3"
+        }
+      ]
+    },
+    {
+      "Name": "midday",
+      "StartTime": "12:00",
+      "EndTime": "18:00",
+      "CueSets": [
+        {
+          "Name": "BreezyBulletin",
+          "Intro": "/mystorage/audio/Breezy_Bulletin_intro.mp3",
+          "Loop": "/mystorage/audio/Breezy_Bulletin_loop.mp3",
+          "Outro": "/mystorage/audio/Breezy_Bulletin_outro.mp3"
+        }
+      ]
+    },
+    {
+      "Name": "evening",
+      "StartTime": "18:00",
+      "EndTime": "00:00",
+      "CueSets": [
+        {
+          "Name": "NightNewsBrief",
+          "Intro": "/mystorage/audio/Night_News_Brief_intro.mp3",
+          "Loop": "/mystorage/audio/Night_News_Brief_loop.mp3",
+          "Outro": "/mystorage/audio/Night_News_Brief_outro.mp3"
+        }
+      ]
     },
     {
       "Name": "night",
-      "Intro": "/mystorage/audio/Night_News_Brief_intro.mp3",
-      "Loop": "/mystorage/audio/Night_News_Brief_loop.mp3",
-      "Outro": "/mystorage/audio/Night_News_Brief_outro.mp3",
-      "StartTime": "21:00",
-      "EndTime": "06:00"
+      "StartTime": "00:00",
+      "EndTime": "06:00",
+      "CueSets": [
+        {
+          "Name": "LateNewsBed",
+          "Intro": "/mystorage/audio/Late_News_Bed_intro.mp3",
+          "Loop": "/mystorage/audio/Late_News_Bed_loop.mp3",
+          "Outro": "/mystorage/audio/Late_News_Bed_outro.mp3"
+        }
+      ]
     }
   ],
   "CueIntroDelaySeconds": 12.0
 }
 ```
 
-- 背景提示音按组管理：`CueGroups` 里每组含 `Intro` / `Loop` / `Outro` 三首，可选 `StartTime` / `EndTime`
-  （北京时间 `HH:mm`，支持跨午夜）。每场播报开始时按当前北京时间选组：命中时间窗的组生效，
-  没有时间窗的组作为默认（白天）版本。当前默认：21:00–次日 06:00 用 `night` 组，其余时间用 `day` 组。
+- 背景提示音按“时段 → 曲目组列表”两级管理：`TimeSlots` 里每个时段一段北京时间时间窗
+  （`StartTime` / `EndTime`，`HH:mm`，支持跨午夜），以及 `CueSets` 曲目组列表；
+  列表每项是一组 `Intro` / `Loop` / `Outro` 三段落，今后可在同一时段内放多组曲目做切换扩展。
+  每场播报开始时按当前北京时间选时段（命中时间窗的时段生效，时段内取第一组曲目；没有时间窗的
+  时段作为全天默认），无法命中时退回第一个时段。当前默认四时段（北京时间）：
+  - `06:00–12:00` `morning`：`BreakingNewsBrief`（原早间曲目）
+  - `12:00–18:00` `midday`：`BreezyBulletin`（新增曲目）
+  - `18:00–24:00` `evening`：`NightNewsBrief`（原晚间曲目）
+  - `24:00–06:00` `night`：`LateNewsBed`（`/mystorage/audio/Late_News_Bed_{intro,loop,outro}.mp3`）
 - 每次触发新闻播报时先播片头，`CueIntroDelaySeconds`（默认 12 秒）后开始朗读第一条；
   朗读内容比片头长则随后接入循环；最后一条朗读结束前约 0.5 秒不等循环点，直接与片尾做 0.5 秒
   交叉淡入；若朗读在片头内就结束，则片头播完直接接片尾（不循环）。提示音用 ffmpeg

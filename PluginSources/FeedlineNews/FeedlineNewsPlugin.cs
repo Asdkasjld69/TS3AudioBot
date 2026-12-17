@@ -50,9 +50,29 @@ namespace FeedlineNews
 		private const float DefaultDuckMusicFactor = 0.25f;
 		// 朗读人声期间背景提示音（片头/循环/片尾）的压低系数，避免盖过人声。
 		private const float DefaultCueSpeechDuckFactor = 0.25f;
-		// 夜间提示音生效时段（北京时间）：21:00 → 次日 06:00。
-		private const string DefaultNightStart = "21:00";
+		// 新闻播报提示音按北京时间分为四个时段：
+		//   06:00–12:00 早间 / 12:00–18:00 午间 / 18:00–24:00 晚间 / 24:00–06:00 夜间。
+		// 夜间时段（次日 00:00–06:00）使用 Late News Bed 曲目。
+		private const string DefaultMorningStart = "06:00";
+		private const string DefaultMorningEnd = "12:00";
+		private const string DefaultMiddayStart = "12:00";
+		private const string DefaultMiddayEnd = "18:00";
+		private const string DefaultEveningStart = "18:00";
+		private const string DefaultEveningEnd = "00:00";
+		private const string DefaultNightStart = "00:00";
 		private const string DefaultNightEnd = "06:00";
+		private const string BreakingNewsIntro = "/mystorage/audio/Breaking_News_Brief_intro.mp3";
+		private const string BreakingNewsLoop = "/mystorage/audio/Breaking_News_Brief_loop.mp3";
+		private const string BreakingNewsOutro = "/mystorage/audio/Breaking_News_Brief_outro.mp3";
+		private const string BreezyBulletinIntro = "/mystorage/audio/Breezy_Bulletin_intro.mp3";
+		private const string BreezyBulletinLoop = "/mystorage/audio/Breezy_Bulletin_loop.mp3";
+		private const string BreezyBulletinOutro = "/mystorage/audio/Breezy_Bulletin_outro.mp3";
+		private const string NightNewsIntro = "/mystorage/audio/Night_News_Brief_intro.mp3";
+		private const string NightNewsLoop = "/mystorage/audio/Night_News_Brief_loop.mp3";
+		private const string NightNewsOutro = "/mystorage/audio/Night_News_Brief_outro.mp3";
+		private const string LateNewsBedIntro = "/mystorage/audio/Late_News_Bed_intro.mp3";
+		private const string LateNewsBedLoop = "/mystorage/audio/Late_News_Bed_loop.mp3";
+		private const string LateNewsBedOutro = "/mystorage/audio/Late_News_Bed_outro.mp3";
 		// 北京时间固定 UTC+8（不随服务器时区/夏令时变化）。
 		private static readonly TimeSpan BeijingOffset = TimeSpan.FromHours(8);
 		// 最后一条人声结束前多久开始交叉淡入到片尾（秒）。
@@ -99,10 +119,11 @@ namespace FeedlineNews
 		private readonly object volumeLock = new object();
 		private float cachedTtsVolume = 100f;
 
-		// 片头 / 循环 / 片尾提示音（按组预解码后的 PCM 缓存，整个插件生命周期只读共享）。
+		// 片头 / 循环 / 片尾提示音（按时段 → 曲目组预解码后的 PCM 缓存，整个插件生命周期只读共享）。
+		// key 为 时段名 → （曲目组列表，顺序与配置一致）。
 		private readonly object cueLock = new object();
 		private bool cueReady;
-		private readonly Dictionary<string, CueSet> cueSets = new Dictionary<string, CueSet>(StringComparer.OrdinalIgnoreCase);
+		private readonly Dictionary<string, List<CueSet>> cueSlots = new Dictionary<string, List<CueSet>>(StringComparer.OrdinalIgnoreCase);
 
 		private sealed class CueSet
 		{
@@ -202,42 +223,95 @@ namespace FeedlineNews
 			public float CueSpeechDuckFactor { get; set; } = DefaultCueSpeechDuckFactor;
 			public int MaxQueue { get; set; } = 50;
 			public int MaxTitleChars { get; set; } = 200;
-			/// <summary>提示音组：每组含片头/循环/片尾三首，可配生效时间窗（北京时间）。</summary>
-			public List<CueGroupSettings> CueGroups { get; set; } = CreateDefaultCueGroups();
+			/// <summary>时段列表：每个时段一段北京时间时间窗 + 该时段的提示音曲目组列表。</summary>
+			public List<TimeSlotSettings> TimeSlots { get; set; } = CreateDefaultTimeSlots();
 			/// <summary>片头开始播放后等待多少秒再开始朗读第一条新闻。</summary>
 			public double CueIntroDelaySeconds { get; set; } = 12.0;
 
-			internal static List<CueGroupSettings> CreateDefaultCueGroups() => new List<CueGroupSettings>
+			private static CueSetSettings BreakingNewsSet() => new CueSetSettings
 			{
-				new CueGroupSettings
+				Name = "BreakingNewsBrief",
+				Intro = BreakingNewsIntro,
+				Loop = BreakingNewsLoop,
+				Outro = BreakingNewsOutro,
+			};
+
+			private static CueSetSettings BreezyBulletinSet() => new CueSetSettings
+			{
+				Name = "BreezyBulletin",
+				Intro = BreezyBulletinIntro,
+				Loop = BreezyBulletinLoop,
+				Outro = BreezyBulletinOutro,
+			};
+
+			private static CueSetSettings NightNewsSet() => new CueSetSettings
+			{
+				Name = "NightNewsBrief",
+				Intro = NightNewsIntro,
+				Loop = NightNewsLoop,
+				Outro = NightNewsOutro,
+			};
+
+			private static CueSetSettings LateNewsBedSet() => new CueSetSettings
+			{
+				Name = "LateNewsBed",
+				Intro = LateNewsBedIntro,
+				Loop = LateNewsBedLoop,
+				Outro = LateNewsBedOutro,
+			};
+
+			internal static List<TimeSlotSettings> CreateDefaultTimeSlots() => new List<TimeSlotSettings>
+			{
+				new TimeSlotSettings
 				{
-					Name = "day",
-					Intro = "/mystorage/audio/Breaking News Brief_intro.mp3",
-					Loop = "/mystorage/audio/Breaking_News_Brief_loop.mp3",
-					Outro = "/mystorage/audio/Breaking_News_Brief_outro.mp3",
+					Name = "morning",
+					StartTime = DefaultMorningStart,
+					EndTime = DefaultMorningEnd,
+					CueSets = { BreakingNewsSet() },
 				},
-				new CueGroupSettings
+				new TimeSlotSettings
+				{
+					Name = "midday",
+					StartTime = DefaultMiddayStart,
+					EndTime = DefaultMiddayEnd,
+					CueSets = { BreezyBulletinSet() },
+				},
+				new TimeSlotSettings
+				{
+					Name = "evening",
+					StartTime = DefaultEveningStart,
+					EndTime = DefaultEveningEnd,
+					CueSets = { NightNewsSet() },
+				},
+				new TimeSlotSettings
 				{
 					Name = "night",
-					Intro = "/mystorage/audio/Night_News_Brief_intro.mp3",
-					Loop = "/mystorage/audio/Night_News_Brief_loop.mp3",
-					Outro = "/mystorage/audio/Night_News_Brief_outro.mp3",
 					StartTime = DefaultNightStart,
 					EndTime = DefaultNightEnd,
+					CueSets = { LateNewsBedSet() },
 				},
 			};
 		}
 
-		private sealed class CueGroupSettings
+		/// <summary>一个时段：北京时间时间窗 + 曲目组列表（今后可在时段内放多组曲目切换）。</summary>
+		private sealed class TimeSlotSettings
+		{
+			public string Name { get; set; } = string.Empty;
+			/// <summary>生效开始时间（北京时间 HH:mm）；与 EndTime 都为空表示全天（作为默认时段）。</summary>
+			public string StartTime { get; set; } = string.Empty;
+			/// <summary>生效结束时间（北京时间 HH:mm），可跨午夜（如 18:00 → 00:00）。</summary>
+			public string EndTime { get; set; } = string.Empty;
+			/// <summary>时段内曲目组列表：每项一组 Intro/Loop/Outro 三段落。</summary>
+			public List<CueSetSettings> CueSets { get; set; } = new List<CueSetSettings>();
+		}
+
+		/// <summary>一组提示音曲目：片头 / 循环 / 片尾三段落。</summary>
+		private sealed class CueSetSettings
 		{
 			public string Name { get; set; } = string.Empty;
 			public string Intro { get; set; } = string.Empty;
 			public string Loop { get; set; } = string.Empty;
 			public string Outro { get; set; } = string.Empty;
-			/// <summary>生效开始时间（北京时间 HH:mm）；与 EndTime 都为空表示全天（作为默认组）。</summary>
-			public string StartTime { get; set; } = string.Empty;
-			/// <summary>生效结束时间（北京时间 HH:mm），可跨午夜（如 21:00 → 06:00）。</summary>
-			public string EndTime { get; set; } = string.Empty;
 		}
 
 		private void LoadSettings()
@@ -260,26 +334,45 @@ namespace FeedlineNews
 				if (loaded.CueSpeechDuckFactor > 0 && loaded.CueSpeechDuckFactor <= 1) settings.CueSpeechDuckFactor = loaded.CueSpeechDuckFactor;
 				if (loaded.MaxQueue >= 1) settings.MaxQueue = loaded.MaxQueue;
 				if (loaded.MaxTitleChars >= 20) settings.MaxTitleChars = loaded.MaxTitleChars;
-				if (loaded.CueGroups != null && loaded.CueGroups.Count > 0)
+				if (loaded.TimeSlots != null && loaded.TimeSlots.Count > 0)
 				{
-					var groups = new List<CueGroupSettings>();
-					foreach (var g in loaded.CueGroups)
+					var slots = new List<TimeSlotSettings>();
+					foreach (var s in loaded.TimeSlots)
 					{
-						if (g == null) continue;
-						if (string.IsNullOrWhiteSpace(g.Intro) || string.IsNullOrWhiteSpace(g.Loop) || string.IsNullOrWhiteSpace(g.Outro))
-							continue;
-						groups.Add(new CueGroupSettings
+						if (s == null) continue;
+						var slotName = string.IsNullOrWhiteSpace(s.Name) ? slots.Count.ToString(CultureInfo.InvariantCulture) : s.Name.Trim();
+						var cueSets = new List<CueSetSettings>();
+						if (s.CueSets != null)
 						{
-							Name = string.IsNullOrWhiteSpace(g.Name) ? groups.Count.ToString(CultureInfo.InvariantCulture) : g.Name.Trim(),
-							Intro = g.Intro.Trim(),
-							Loop = g.Loop.Trim(),
-							Outro = g.Outro.Trim(),
-							StartTime = (g.StartTime ?? string.Empty).Trim(),
-							EndTime = (g.EndTime ?? string.Empty).Trim(),
+							foreach (var c in s.CueSets)
+							{
+								if (c == null) continue;
+								if (string.IsNullOrWhiteSpace(c.Intro) || string.IsNullOrWhiteSpace(c.Loop) || string.IsNullOrWhiteSpace(c.Outro))
+									continue;
+								cueSets.Add(new CueSetSettings
+								{
+									Name = string.IsNullOrWhiteSpace(c.Name) ? cueSets.Count.ToString(CultureInfo.InvariantCulture) : c.Name.Trim(),
+									Intro = c.Intro.Trim(),
+									Loop = c.Loop.Trim(),
+									Outro = c.Outro.Trim(),
+								});
+							}
+						}
+						if (cueSets.Count == 0)
+						{
+							Log.Warn("FeedlineNews: 时段「{0}」没有可用的提示音曲目，已忽略", slotName);
+							continue;
+						}
+						slots.Add(new TimeSlotSettings
+						{
+							Name = slotName,
+							StartTime = (s.StartTime ?? string.Empty).Trim(),
+							EndTime = (s.EndTime ?? string.Empty).Trim(),
+							CueSets = cueSets,
 						});
 					}
-					if (groups.Count > 0)
-						settings.CueGroups = groups;
+					if (slots.Count > 0)
+						settings.TimeSlots = slots;
 				}
 				if (loaded.CueIntroDelaySeconds >= 0 && loaded.CueIntroDelaySeconds <= 300)
 					settings.CueIntroDelaySeconds = loaded.CueIntroDelaySeconds;
@@ -1418,66 +1511,77 @@ namespace FeedlineNews
 					if (cueReady)
 						return;
 				}
-				var loaded = new Dictionary<string, CueSet>(StringComparer.OrdinalIgnoreCase);
-				foreach (var group in settings.CueGroups)
+				var loaded = new Dictionary<string, List<CueSet>>(StringComparer.OrdinalIgnoreCase);
+				foreach (var slot in settings.TimeSlots)
 				{
-					var name = string.IsNullOrWhiteSpace(group.Name) ? "default" : group.Name;
-					var label = name + " ";
-					var set = new CueSet
+					var slotName = string.IsNullOrWhiteSpace(slot.Name) ? "default" : slot.Name;
+					var sets = new List<CueSet>();
+					foreach (var group in slot.CueSets)
 					{
-						Intro = DecodeCue(group.Intro, label + "片头"),
-						Loop = DecodeCue(group.Loop, label + "循环"),
-						Outro = DecodeCue(group.Outro, label + "片尾"),
-					};
-					loaded[name] = set;
-					Log.Info("FeedlineNews: 提示音组「{0}」已就绪（片头 {1}，循环 {2}，片尾 {3}）",
-						name,
-						set.Intro != null ? "已加载" : "缺失",
-						set.Loop != null ? "已加载" : "缺失",
-						set.Outro != null ? "已加载" : "缺失");
+						var name = string.IsNullOrWhiteSpace(group.Name) ? sets.Count.ToString(CultureInfo.InvariantCulture) : group.Name;
+						var label = slotName + "/" + name + " ";
+						var set = new CueSet
+						{
+							Intro = DecodeCue(group.Intro, label + "片头"),
+							Loop = DecodeCue(group.Loop, label + "循环"),
+							Outro = DecodeCue(group.Outro, label + "片尾"),
+						};
+						sets.Add(set);
+						Log.Info("FeedlineNews: 时段「{0}」曲目组「{1}」已就绪（片头 {2}，循环 {3}，片尾 {4}）",
+							slotName,
+							name,
+							set.Intro != null ? "已加载" : "缺失",
+							set.Loop != null ? "已加载" : "缺失",
+							set.Outro != null ? "已加载" : "缺失");
+					}
+					if (sets.Count > 0)
+						loaded[slotName] = sets;
 				}
 				lock (cueLock)
 				{
-					cueSets.Clear();
+					cueSlots.Clear();
 					foreach (var kv in loaded)
-						cueSets[kv.Key] = kv.Value;
+						cueSlots[kv.Key] = kv.Value;
 					cueReady = true;
 				}
 			}
 		}
 
-		/// <summary>按北京时间选出生效的提示音组；无法确定时退回第一组。</summary>
+		/// <summary>按北京时间选出生效时段的提示音组（时段内多组曲目时取第一组）；无法确定时退回第一个时段。</summary>
 		private CueSet? SelectCueSet(DateTime utcNow)
 		{
-			var groups = settings.CueGroups;
-			if (groups.Count == 0)
+			var slots = settings.TimeSlots;
+			if (slots.Count == 0)
 				return null;
 			var beijing = DateTime.SpecifyKind(utcNow + BeijingOffset, DateTimeKind.Unspecified);
 			var nowTs = beijing.TimeOfDay;
-			foreach (var g in groups)
+			foreach (var s in slots)
 			{
-				if (string.IsNullOrWhiteSpace(g.StartTime) || string.IsNullOrWhiteSpace(g.EndTime))
+				if (string.IsNullOrWhiteSpace(s.StartTime) || string.IsNullOrWhiteSpace(s.EndTime))
 					continue;
-				if (!TryParseClock(g.StartTime, out var start) || !TryParseClock(g.EndTime, out var end))
+				if (!TryParseClock(s.StartTime, out var start) || !TryParseClock(s.EndTime, out var end))
 					continue;
 				if (InWindow(nowTs, start, end))
-				{
-					lock (cueLock)
-						return cueSets.TryGetValue(string.IsNullOrWhiteSpace(g.Name) ? "default" : g.Name, out var set) ? set : null;
-				}
+					return PickCueFromSlot(s);
 			}
-			// 没有命中任何时间窗：使用第一个无时间窗（全天）的组，否则第一组。
-			foreach (var g in groups)
+			// 没有命中任何时间窗：优先使用第一个无时间窗（全天）的时段，否则第一个时段。
+			foreach (var s in slots)
 			{
-				if (string.IsNullOrWhiteSpace(g.StartTime) && string.IsNullOrWhiteSpace(g.EndTime))
-				{
-					lock (cueLock)
-						return cueSets.TryGetValue(string.IsNullOrWhiteSpace(g.Name) ? "default" : g.Name, out var set) ? set : null;
-				}
+				if (string.IsNullOrWhiteSpace(s.StartTime) && string.IsNullOrWhiteSpace(s.EndTime))
+					return PickCueFromSlot(s);
 			}
-			var first = groups[0];
+			return PickCueFromSlot(slots[0]);
+		}
+
+		private CueSet? PickCueFromSlot(TimeSlotSettings slot)
+		{
+			var slotName = string.IsNullOrWhiteSpace(slot.Name) ? "default" : slot.Name;
 			lock (cueLock)
-				return cueSets.TryGetValue(string.IsNullOrWhiteSpace(first.Name) ? "default" : first.Name, out var fallback) ? fallback : null;
+			{
+				if (!cueSlots.TryGetValue(slotName, out var sets) || sets.Count == 0)
+					return null;
+				return sets[0];
+			}
 		}
 
 		private static bool TryParseClock(string text, out TimeSpan time)
