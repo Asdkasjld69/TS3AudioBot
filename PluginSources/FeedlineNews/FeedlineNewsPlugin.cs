@@ -1685,7 +1685,7 @@ namespace FeedlineNews
 			private readonly byte[]? outro;
 			private readonly float gain;
 			private readonly float speechDuckFactor;
-			// 朗读结束、提示音回到原音量时的线性淡入采样数：500ms @ 48kHz 立体声（每 short 一个样本）。
+			// 提示音音量线性渐变采样数：500ms @ 48kHz 立体声（每 short 一个样本）。
 			private const long SpeechUnduckFadeSamples = 48000L;
 			private float speechGain = 1f;
 			private float speechTarget = 1f;
@@ -1809,34 +1809,38 @@ namespace FeedlineNews
 				}
 			}
 
-			/// <summary>人声朗读期间压低提示音；读完线性恢复。</summary>
+			/// <summary>人声朗读期间压低提示音；开始与结束都做 500ms 线性渐变。</summary>
 			public void SetSpeechDucked(bool ducked)
 			{
 				lock (sync)
 				{
+					var target = ducked ? speechDuckFactor : 1f;
 					if (ducked)
 					{
-						// 压低立即生效（与音乐 duck 一致），并取消进行中的恢复渐变。
-						speechGain = speechDuckFactor;
-						speechTarget = speechDuckFactor;
-						speechRampRemaining = 0;
-						speechRampStep = 0f;
-						return;
+						// 已经在压低途中（或已压到位）就不重启渐变，避免反复调用把淡出拉长。
+						if (speechRampRemaining > 0 && speechTarget <= speechDuckFactor)
+							return;
+						if (speechRampRemaining <= 0 && Math.Abs(speechGain - target) < 1e-4f)
+							return;
 					}
-					if (Math.Abs(speechGain - 1f) < 1e-4f)
+					else
 					{
-						speechGain = 1f;
-						speechTarget = 1f;
-						speechRampRemaining = 0;
-						speechRampStep = 0f;
-						return;
+						if (Math.Abs(speechGain - 1f) < 1e-4f)
+						{
+							speechGain = 1f;
+							speechTarget = 1f;
+							speechRampRemaining = 0;
+							speechRampStep = 0f;
+							return;
+						}
+						// 已经在恢复途中就不重启渐变，避免反复调用把淡入拉长。
+						if (speechRampRemaining > 0 && speechTarget >= 1f)
+							return;
 					}
-					// 已经在恢复途中就不重启渐变，避免反复调用把淡入拉长。
-					if (speechRampRemaining > 0 && speechTarget >= 1f)
-						return;
-					speechTarget = 1f;
+					// 从当前增益出发线性过渡到目标，覆盖进行中的反向渐变。
+					speechTarget = target;
 					speechRampRemaining = SpeechUnduckFadeSamples;
-					speechRampStep = (1f - speechGain) / SpeechUnduckFadeSamples;
+					speechRampStep = (target - speechGain) / SpeechUnduckFadeSamples;
 				}
 			}
 

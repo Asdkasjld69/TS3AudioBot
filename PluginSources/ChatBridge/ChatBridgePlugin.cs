@@ -3013,7 +3013,8 @@ namespace ChatBridge
 
 			// 音乐音量只作用于音乐源（Player.MusicVolume），人声作为独立音源并入
 			// MergePipe，不在那条链上；它的音量由 Volume（tts volume）单独决定。
-			// 播报时把音乐压低一点，人声才听得清。
+			// 播报时把音乐压低一点，人声才听得清；Player.HoldMusicDucked/ReleaseMusicDucked
+			// 在压低与恢复两端都做 0.5 秒线性渐变，与新闻播报轨共用同一套逻辑。
 			private const float DuckMusicFactor = 0.25f;
 
 			private readonly Player player;
