@@ -112,6 +112,9 @@ ts3ab-ctl fx params [模块]                    # 查看参数、范围与说明
 ts3ab-ctl fx preset <名称>                    # 预设：parking/loudness/russian/deep/sharp/default
 ts3ab-ctl fx set <模块> <参数> <值>           # 微调任意参数
 ts3ab-ctl fx reset                            # 恢复默认参数
+ts3ab-ctl newscue [list [时段]]               # 查看新闻播报配乐曲组与下一场曲目
+ts3ab-ctl newscue add <时段> <曲组名> <片头> <循环> <片尾>   # 追加一组（持久化）
+ts3ab-ctl newscue remove <时段> <曲组名|序号>              # 删除一组（持久化）
 ts3ab-ctl feedline status                     # feedline 新闻服务状态
 ts3ab-ctl feedline interval 60                # 新闻轮询间隔（10-3600 秒，持久化）
 ts3ab-ctl feedline disable <id> | enable <id> # 启停单个信源（持久化）
@@ -127,6 +130,9 @@ ts3ab-ctl feedline config [JSON]              # 直接读写 feedlined /config
 `feedline` 命令把请求转给本机 `127.0.0.1:8787` 的 feedlined HTTP API
 （token 取自 `/etc/feedline/config.json` 的 `service.token`），改动由
 feedlined 自己写回 `/etc/feedline/config.json`，重启后仍然生效。
+
+`newscue` 命令经 CommandManager 直接转发到 FeedlineNews 插件注册的 `!newscue` 命令
+（与聊天里的 `!newscue` 同一实现），改动写回插件目录的 `FeedlineNews.settings.json`。
 
 `send` 让模型能以 bot 的身份给指定客户端发私信，目标可以是昵称、
 `#clientId` 或 `uid:<uid>`；带空格的昵称用双引号包起来。正文不做任何转义、

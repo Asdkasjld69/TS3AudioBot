@@ -22,6 +22,9 @@
     ts3ab-ctl fx params [模块]       # 列出参数、范围、默认值与说明
     ts3ab-ctl fx set <模块> <参数> <值>
     ts3ab-ctl fx reset               # 恢复默认参数
+    ts3ab-ctl newscue [list [slot]]  # 查看新闻播报配乐曲组与下一场曲目
+    ts3ab-ctl newscue add <slot> <name> <intro> <loop> <outro>  # 追加一组配乐（持久化）
+    ts3ab-ctl newscue remove <slot> <name|序号>                 # 删除一组配乐（持久化）
     ts3ab-ctl feedline status        # feedline 新闻服务状态
     ts3ab-ctl feedline interval 60   # 设置轮询间隔（10-3600 秒，持久化）
     ts3ab-ctl feedline disable <id>  # 停用某个信源
@@ -62,6 +65,12 @@ reverb（混响）、distortion（失真/炸麦）、compressor（压缩）、
 master（主增益）、limiter（限幅）。先用 `fx params` 看参数名与范围，再把
 `fx preset parking|loudness|russian|deep|sharp` 或 `fx set ...` 设成想要的效果；
 `fx reset` 恢复默认（全部效果关闭）。
+
+newscue 管理新闻播报的配乐（片头/循环/片尾曲组），每个时段有多组时，
+同一时段内每场播报按数组顺序循环下一组（1→2→…→1）。
+list 查看各时段曲组与下一场将用哪一组；add 追加一组（三个音频路径必须已存在）；
+remove 按曲组名或序号删除（至少保留一组）。改动立即生效并写回插件的
+FeedlineNews.settings.json，重启后仍保留；参数里不能含空格。
 
 send 的目标可以是昵称、#clientId 或 uid:<uid>；带空格的昵称用双引号包起来。
 正文不做任何转义、截断或过滤。用 "-" 从 stdin 读取时，空白与换行原样保留；

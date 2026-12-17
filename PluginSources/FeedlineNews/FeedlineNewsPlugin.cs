@@ -31,6 +31,7 @@ using Newtonsoft.Json.Linq;
 using NLog;
 using TS3AudioBot;
 using TS3AudioBot.Audio;
+using TS3AudioBot.CommandSystem;
 using TS3AudioBot.Config;
 using TS3AudioBot.Plugins;
 using TSLib;
@@ -101,6 +102,10 @@ namespace FeedlineNews
 		private readonly string chatBridgeSettingsFile;
 
 		private PluginSettings settings = new PluginSettings();
+		private readonly object settingsLock = new object();
+		private readonly object saveLock = new object();
+		// 每个时段下一次播报要用的曲组下标（按 TimeSlotSettings 实例记录，仅内存，重启从第一组开始）。
+		private readonly Dictionary<TimeSlotSettings, int> cueCursor = new Dictionary<TimeSlotSettings, int>();
 
 		// 待播报队列：LinkedList 便于在容量不足时从“新”的一端丢（保留旧条目，
 		// 保持从旧到新的朗读顺序）。所有访问都在 queueLock 下进行。
@@ -214,6 +219,8 @@ namespace FeedlineNews
 			public int MaxQueue { get; set; } = 50;
 			public int MaxTitleChars { get; set; } = 200;
 			/// <summary>时段列表：每个时段一段北京时间时间窗 + 该时段的提示音曲目组列表。</summary>
+			/// <remarks>Replace：反序列化时替换默认列表，避免向默认四时段后面追加导致重复。</remarks>
+			[JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
 			public List<TimeSlotSettings> TimeSlots { get; set; } = CreateDefaultTimeSlots();
 			/// <summary>片头开始播放后等待多少秒再开始朗读第一条新闻。</summary>
 			public double CueIntroDelaySeconds { get; set; } = 12.0;
@@ -362,7 +369,13 @@ namespace FeedlineNews
 						});
 					}
 					if (slots.Count > 0)
-						settings.TimeSlots = slots;
+					{
+						lock (settingsLock)
+						{
+							settings.TimeSlots = slots;
+							cueCursor.Clear();
+						}
+					}
 				}
 				if (loaded.CueIntroDelaySeconds >= 0 && loaded.CueIntroDelaySeconds <= 300)
 					settings.CueIntroDelaySeconds = loaded.CueIntroDelaySeconds;
@@ -1485,44 +1498,80 @@ namespace FeedlineNews
 
 		// ── 片头 / 循环 / 片尾提示音（按场现解码 + 状态机音源） ─────────────
 
-		/// <summary>按北京时间选出生效时段的第一个曲目组（Intro/Loop/Outro 一组）；无法确定时退回第一个时段。</summary>
+		/// <summary>
+		/// 按北京时间选出生效时段，并在该时段的曲组数组里按顺序循环取下一组
+		/// （Intro/Loop/Outro 一组）；无法确定时退回第一个时段。
+		/// </summary>
 		private (string SlotName, CueSetSettings Group)? SelectCueGroup(DateTime utcNow)
 		{
-			var slots = settings.TimeSlots;
-			if (slots.Count == 0)
-				return null;
-			var beijing = DateTime.SpecifyKind(utcNow + BeijingOffset, DateTimeKind.Unspecified);
-			var nowTs = beijing.TimeOfDay;
-			TimeSlotSettings? chosen = null;
-			foreach (var s in slots)
+			lock (settingsLock)
 			{
-				if (string.IsNullOrWhiteSpace(s.StartTime) || string.IsNullOrWhiteSpace(s.EndTime))
-					continue;
-				if (!TryParseClock(s.StartTime, out var start) || !TryParseClock(s.EndTime, out var end))
-					continue;
-				if (InWindow(nowTs, start, end))
-				{
-					chosen = s;
-					break;
-				}
-			}
-			// 没有命中任何时间窗：优先使用第一个无时间窗（全天）的时段，否则第一个时段。
-			if (chosen == null)
-			{
+				var slots = settings.TimeSlots;
+				if (slots.Count == 0)
+					return null;
+				var beijing = DateTime.SpecifyKind(utcNow + BeijingOffset, DateTimeKind.Unspecified);
+				var nowTs = beijing.TimeOfDay;
+				TimeSlotSettings? chosen = null;
 				foreach (var s in slots)
 				{
-					if (string.IsNullOrWhiteSpace(s.StartTime) && string.IsNullOrWhiteSpace(s.EndTime))
+					if (string.IsNullOrWhiteSpace(s.StartTime) || string.IsNullOrWhiteSpace(s.EndTime))
+						continue;
+					if (!TryParseClock(s.StartTime, out var start) || !TryParseClock(s.EndTime, out var end))
+						continue;
+					if (InWindow(nowTs, start, end))
 					{
 						chosen = s;
 						break;
 					}
 				}
+				// 没有命中任何时间窗：优先使用第一个无时间窗（全天）的时段，否则第一个时段。
+				if (chosen == null)
+				{
+					foreach (var s in slots)
+					{
+						if (string.IsNullOrWhiteSpace(s.StartTime) && string.IsNullOrWhiteSpace(s.EndTime))
+						{
+							chosen = s;
+							break;
+						}
+					}
+				}
+				chosen ??= slots[0];
+				if (chosen.CueSets == null || chosen.CueSets.Count == 0)
+					return null;
+				var sets = chosen.CueSets;
+				if (!cueCursor.TryGetValue(chosen, out var index) || index < 0 || index >= sets.Count)
+					index = 0;
+				var current = sets[index];
+				if (current == null)
+				{
+					index = 0;
+					current = sets[0];
+					if (current == null)
+						return null;
+				}
+				// 拷一份快照给播报线程，避免命令并发修改曲组列表时读到半更新的对象。
+				var group = new CueSetSettings
+				{
+					Name = current.Name ?? string.Empty,
+					Intro = current.Intro ?? string.Empty,
+					Loop = current.Loop ?? string.Empty,
+					Outro = current.Outro ?? string.Empty,
+				};
+				cueCursor[chosen] = (index + 1) % sets.Count;
+				var slotName = SlotNameOf(chosen);
+				Log.Info("FeedlineNews: 时段「{0}」按顺序循环到第 {1}/{2} 组曲目「{3}」",
+					slotName, index + 1, sets.Count,
+					string.IsNullOrWhiteSpace(group.Name) ? (index + 1).ToString(CultureInfo.InvariantCulture) : group.Name);
+				return (slotName, group);
 			}
-			chosen ??= slots[0];
-			if (chosen.CueSets == null || chosen.CueSets.Count == 0)
-				return null;
-			var slotName = string.IsNullOrWhiteSpace(chosen.Name) ? "default" : chosen.Name;
-			return (slotName, chosen.CueSets[0]);
+		}
+
+		private static string SlotNameOf(TimeSlotSettings slot)
+		{
+			if (!string.IsNullOrWhiteSpace(slot.Name))
+				return slot.Name.Trim();
+			return "default";
 		}
 
 		/// <summary>把当前曲目组的 Intro/Loop/Outro 现解码成 PCM；本场播报结束后丢弃。</summary>
@@ -1543,6 +1592,218 @@ namespace FeedlineNews
 				set.Loop != null ? "已加载" : "缺失",
 				set.Outro != null ? "已加载" : "缺失");
 			return set;
+		}
+
+		// ── 运行时配乐曲组管理（!newscue，持久化到 FeedlineNews.settings.json） ──
+
+		[Command("newscue")]
+		[Usage("", "显示各时段配乐曲组与下一场将使用的曲目组。")]
+		[Usage("list [slot]", "列出指定时段（或全部时段）的配乐曲组。")]
+		[Usage("add <slot> <name> <intro> <loop> <outro>", "向时段追加一组配乐（三段落路径须为存在的文件），立即持久化。")]
+		[Usage("remove <slot> <name|序号>", "从时段删除一组配乐（至少保留一组），立即持久化。")]
+		public string CommandNewscue(params string[] args)
+		{
+			var a = args ?? Array.Empty<string>();
+			var head = a.Length == 0 ? "list" : a[0].Trim().ToLowerInvariant();
+			switch (head)
+			{
+			case "list":
+			case "show":
+				return DescribeCueSlots(a.Length >= 2 ? a[1].Trim() : null);
+
+			case "add":
+				if (a.Length < 6)
+					throw new CommandException("用法：!newscue add <slot> <name> <intro> <loop> <outro>", CommandExceptionReason.CommandError);
+				return AddCueGroup(a[1].Trim(), a[2].Trim(), a[3].Trim(), a[4].Trim(), a[5].Trim());
+
+			case "remove":
+			case "rm":
+				if (a.Length < 3)
+					throw new CommandException("用法：!newscue remove <slot> <name|序号>", CommandExceptionReason.CommandError);
+				return RemoveCueGroup(a[1].Trim(), a[2].Trim());
+
+			case "help":
+			case "?":
+				return "用法：!newscue [list [slot] | add <slot> <name> <intro> <loop> <outro> | remove <slot> <name|序号>]";
+
+			default:
+				throw new CommandException(
+					"用法：!newscue [list [slot] | add <slot> <name> <intro> <loop> <outro> | remove <slot> <name|序号>]",
+					CommandExceptionReason.CommandError);
+			}
+		}
+
+		private string DescribeCueSlots(string? slotFilter)
+		{
+			lock (settingsLock)
+			{
+				var slots = settings.TimeSlots;
+				if (slots.Count == 0)
+					return "FeedlineNews：没有配置任何时段。";
+				TimeSlotSettings? only = null;
+				if (!string.IsNullOrWhiteSpace(slotFilter))
+				{
+					only = FindSlotLocked(slotFilter);
+					if (only == null)
+						throw new CommandException("没有这个时段：「" + slotFilter + "」", CommandExceptionReason.CommandError);
+				}
+				var sb = new StringBuilder();
+				foreach (var slot in slots)
+				{
+					if (only != null && !ReferenceEquals(slot, only))
+						continue;
+					var slotName = SlotNameOf(slot);
+					if (sb.Length > 0)
+						sb.Append('\n');
+					var window = string.IsNullOrWhiteSpace(slot.StartTime) && string.IsNullOrWhiteSpace(slot.EndTime)
+						? "全天"
+						: slot.StartTime + "–" + slot.EndTime;
+					sb.Append("时段 ").Append(slotName).Append("（").Append(window).Append("，")
+						.Append(slot.CueSets?.Count ?? 0).Append(" 组）：");
+					if (slot.CueSets == null || slot.CueSets.Count == 0)
+					{
+						sb.Append("（空）");
+						continue;
+					}
+					cueCursor.TryGetValue(slot, out var next);
+					for (var i = 0; i < slot.CueSets.Count; i++)
+					{
+						var c = slot.CueSets[i];
+						sb.Append('\n').Append("  ").Append(i + 1).Append(". ")
+							.Append(string.IsNullOrWhiteSpace(c.Name) ? (i + 1).ToString(CultureInfo.InvariantCulture) : c.Name);
+						if (i == next)
+							sb.Append("（下一场）");
+					}
+				}
+				return sb.ToString();
+			}
+		}
+
+		private string AddCueGroup(string slotName, string groupName, string intro, string loop, string outro)
+		{
+			if (string.IsNullOrWhiteSpace(groupName))
+				throw new CommandException("曲组名不能为空。", CommandExceptionReason.CommandError);
+			foreach (var pair in new[] { Tuple.Create("片头", intro), Tuple.Create("循环", loop), Tuple.Create("片尾", outro) })
+			{
+				if (string.IsNullOrWhiteSpace(pair.Item2) || !File.Exists(pair.Item2))
+					throw new CommandException(pair.Item1 + "文件不存在：" + pair.Item2, CommandExceptionReason.CommandError);
+			}
+
+			string message;
+			lock (settingsLock)
+			{
+				var slot = FindSlotLocked(slotName);
+				if (slot == null)
+					throw new CommandException("没有这个时段：「" + slotName + "」", CommandExceptionReason.CommandError);
+				slot.CueSets ??= new List<CueSetSettings>();
+				if (slot.CueSets.Any(c => c != null && c.Name.Equals(groupName, StringComparison.OrdinalIgnoreCase)))
+					throw new CommandException("时段「" + slotName + "」已有同名曲组「" + groupName + "」，请先 remove 再添加。", CommandExceptionReason.CommandError);
+				slot.CueSets.Add(new CueSetSettings
+				{
+					Name = groupName,
+					Intro = intro,
+					Loop = loop,
+					Outro = outro,
+				});
+				message = "已向时段「" + SlotNameOf(slot) + "」添加曲组「" + groupName + "」（共 "
+					+ slot.CueSets.Count.ToString(CultureInfo.InvariantCulture) + " 组）。";
+			}
+			return SaveSettings() ? message : message + "但写入设置文件失败，重启后会丢失。";
+		}
+
+		private string RemoveCueGroup(string slotName, string target)
+		{
+			string message;
+			lock (settingsLock)
+			{
+				var slot = FindSlotLocked(slotName);
+				if (slot == null)
+					throw new CommandException("没有这个时段：「" + slotName + "」", CommandExceptionReason.CommandError);
+				var sets = slot.CueSets;
+				if (sets == null || sets.Count == 0)
+					throw new CommandException("时段「" + slotName + "」没有曲组可删除。", CommandExceptionReason.CommandError);
+
+				var index = -1;
+				if (int.TryParse(target, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+				{
+					if (parsed >= 1 && parsed <= sets.Count)
+						index = parsed - 1;
+				}
+				if (index < 0)
+				{
+					for (var i = 0; i < sets.Count; i++)
+					{
+						if (sets[i] != null && sets[i].Name.Equals(target, StringComparison.OrdinalIgnoreCase))
+						{
+							index = i;
+							break;
+						}
+					}
+				}
+				if (index < 0)
+					throw new CommandException("时段「" + slotName + "」里没有曲组「" + target + "」。", CommandExceptionReason.CommandError);
+				if (sets.Count <= 1)
+					throw new CommandException("时段「" + slotName + "」至少保留一组曲目，不能删除最后一组。", CommandExceptionReason.CommandError);
+
+				var removed = sets[index];
+				sets.RemoveAt(index);
+				if (cueCursor.TryGetValue(slot, out var cur))
+				{
+					if (index < cur) cur--;
+					if (cur < 0 || cur >= sets.Count) cur = 0;
+					cueCursor[slot] = cur;
+				}
+				message = "已从时段「" + SlotNameOf(slot) + "」删除曲组「"
+					+ (string.IsNullOrWhiteSpace(removed.Name) ? target : removed.Name) + "」（剩余 "
+					+ sets.Count.ToString(CultureInfo.InvariantCulture) + " 组）。";
+			}
+			return SaveSettings() ? message : message + "但写入设置文件失败，重启后会丢失。";
+		}
+
+		private TimeSlotSettings? FindSlotLocked(string slotName)
+		{
+			if (string.IsNullOrWhiteSpace(slotName))
+				return null;
+			foreach (var s in settings.TimeSlots)
+			{
+				if (s == null)
+					continue;
+				if (s.Name != null && s.Name.Equals(slotName, StringComparison.OrdinalIgnoreCase))
+					return s;
+			}
+			return null;
+		}
+
+		/// <summary>把当前设置原子写回 FeedlineNews.settings.json。</summary>
+		private bool SaveSettings()
+		{
+			try
+			{
+				lock (saveLock)
+				{
+					string json;
+					lock (settingsLock)
+					{
+						json = JsonConvert.SerializeObject(settings, Formatting.Indented);
+					}
+					var dir = Path.GetDirectoryName(settingsFile);
+					if (!string.IsNullOrEmpty(dir))
+						Directory.CreateDirectory(dir);
+					var tmp = settingsFile + ".tmp";
+					File.WriteAllText(tmp, json, new UTF8Encoding(false));
+					if (File.Exists(settingsFile))
+						File.Replace(tmp, settingsFile, null);
+					else
+						File.Move(tmp, settingsFile);
+				}
+				Log.Info("FeedlineNews: 已保存设置 {0}", settingsFile);
+				return true;
+			}
+			catch (Exception ex)
+			{
+				Log.Warn(ex, "FeedlineNews: 写不了设置 {0}", settingsFile);
+				return false;
+			}
 		}
 
 		private static bool TryParseClock(string text, out TimeSpan time)

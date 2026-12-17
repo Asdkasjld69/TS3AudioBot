@@ -91,9 +91,10 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
 
 - 背景提示音按“时段 → 曲目组列表”两级管理：`TimeSlots` 里每个时段一段北京时间时间窗
   （`StartTime` / `EndTime`，`HH:mm`，支持跨午夜），以及 `CueSets` 曲目组列表；
-  列表每项是一组 `Intro` / `Loop` / `Outro` 三段落，今后可在同一时段内放多组曲目做切换扩展。
-  每场播报开始时按当前北京时间选时段（命中时间窗的时段生效，时段内取第一组曲目；没有时间窗的
-  时段作为全天默认），无法命中时退回第一个时段。当前默认四时段（北京时间）：
+  列表每项是一组 `Intro` / `Loop` / `Outro` 三段落。同一时段内有多组曲目时，
+  该时段的每一场播报按数组顺序循环取下一组（1 → 2 → … → 1），下标仅存内存，重启后从第一组开始。
+  每场播报开始时按当前北京时间选时段（没有时间窗的时段作为全天默认），无法命中时退回第一个时段。
+  当前默认四时段（北京时间）：
   - `06:00–12:00` `morning`：`BreakingNewsBrief`（原早间曲目）
   - `12:00–18:00` `midday`：`BreezyBulletin`（新增曲目）
   - `18:00–24:00` `evening`：`NightNewsBrief`（原晚间曲目）
@@ -105,6 +106,12 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
   不跨播报常驻内存；与音乐及 TTS 共享同一份 `TtsVolume` 音量，
   同样压低音乐；提示音文件缺失时仅记 WARN，朗读照常进行。
 
+- 运行时增删曲组：聊天命令 `!newscue`（或 `ts3ab-ctl newscue`，经 ChatBridge 控制通道同一条插件命令）
+  - `!newscue` / `!newscue list [slot]`：查看各时段曲组与下一场将使用的曲组
+  - `!newscue add <slot> <name> <intro> <loop> <outro>`：向时段追加一组，三个音频路径须为已存在文件
+  - `!newscue remove <slot> <name|序号>`：按名称或 1 起始序号删除一组（至少保留一组）
+  每次增删立即写回 `FeedlineNews.settings.json`（临时文件 + 替换），重启后仍保留；
+  权限项为 `cmd.newscue`（已列在 `rights.toml` 的 Playing 规则中）。
 - `Token` 为空时，自动从 `/etc/feedline/config.json` 里指向本监听地址的 hook
   的 `X-Bot-Token` 请求头继承 token。
 - `Voice` 为 DeepSeek TTS 音色：`stella`（女声，默认）或 `tide`（男声），也接受

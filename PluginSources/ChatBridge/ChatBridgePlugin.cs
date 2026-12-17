@@ -197,7 +197,12 @@ namespace ChatBridge
 			"feedline items [信源id|all] [数量]（读取已缓存的新闻标题/链接/摘要；沙箱里读不到 feedline 的 token 和 /etc 配置，" +
 			"要查新闻内容一律走这个命令，不要自己去读 /etc/feedline/config.json 或直接 curl 8787）。" +
 			"用户说新闻太频繁/太久没更新就调 interval；说某些源不想要就 disable；" +
-			"要加新 RSS 源用 add（id 用字母数字下划线，lang 如 zh/en/de，url 必须以 http 开头）。";
+			"要加新 RSS 源用 add（id 用字母数字下划线，lang 如 zh/en/de，url 必须以 http 开头）。" +
+			"新闻播报配乐（片头/循环/片尾曲组）用 ts3ab-ctl newscue 控制：" +
+			"newscue 或 newscue list [时段] 查看各时段曲组（同一时段内每场播报按数组顺序循环下一组），" +
+			"newscue add <时段> <曲组名> <片头路径> <循环路径> <片尾路径> 追加一组（三个路径须是存在的音频文件），" +
+			"newscue remove <时段> <曲组名|序号> 删除一组（至少保留一组）。" +
+			"时段名为 morning/midday/evening/night 等 settings 里的名称；改动立即生效并持久化，参数不能含空格。";
 
 		// 私聊：一个 uid 一条会话，可以回答得完整一些。
 		// 记忆分区由 ts3ab-mem 按 .speaker 自动注入，模型不需要管分区名。
@@ -1421,6 +1426,7 @@ namespace ChatBridge
 					+ "send <目标> <内容>（目标可为昵称、#clientId 或 uid:...）\n"
 					+ "say [--voice stella|tide] <文本> | say stop（语音播报 / 打断）\n"
 					+ "fx [参数...]（音频效果链：fx help / fx preset / fx params / fx set ...）\n"
+					+ "newscue [list [slot]|add <slot> <name> <intro> <loop> <outro>|remove <slot> <name|序号>]（新闻播报配乐曲组，持久化）\n"
 					+ "feedline [status|interval <秒>|enable|disable <id>|notify_initial on|off|refresh [id|all]|sources|items [id|all] [数量]|add <id> <lang> <url> <名称>|remove <id>]";
 
 			case "status":
@@ -1482,6 +1488,9 @@ namespace ChatBridge
 			case "fx":
 				return await ExecuteFxControl(arg).ConfigureAwait(false);
 
+			case "newscue":
+				return await ExecuteNewscueControl(arg).ConfigureAwait(false);
+
 			case "feedline":
 				return await ControlFeedline(arg).ConfigureAwait(false);
 
@@ -1497,6 +1506,20 @@ namespace ChatBridge
 		/// </summary>
 		private async Task<string> ExecuteFxControl(string arg)
 		{
+			return await ExecuteLiteralCommand("fx", arg, 16).ConfigureAwait(false);
+		}
+
+		/// <summary>
+		/// 新闻播报配乐曲组管理（!newscue）。与 fx 一样按字面量参数直接交给
+		/// CommandManager，走 FeedlineNews 插件注册的同一命令（含持久化）。
+		/// </summary>
+		private async Task<string> ExecuteNewscueControl(string arg)
+		{
+			return await ExecuteLiteralCommand("newscue", arg, 6).ConfigureAwait(false);
+		}
+
+		private async Task<string> ExecuteLiteralCommand(string command, string arg, int maxTokens)
+		{
 			var info = new ExecutionInformation();
 			info.AddModule(commands);
 			info.AddModule(new CallerInfo(true)
@@ -1507,12 +1530,12 @@ namespace ChatBridge
 			});
 			info.AddModule(Filter.GetFilterByNameOrDefault("exact"));
 
-			var args = new List<ICommand> { new ResultCommand("fx") };
+			var args = new List<ICommand> { new ResultCommand(command) };
 			if (!string.IsNullOrWhiteSpace(arg))
 			{
 				var tokens = arg.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-				if (tokens.Length > 16)
-					throw new InvalidOperationException("fx 参数过多");
+				if (tokens.Length > maxTokens)
+					throw new InvalidOperationException(command + " 参数过多");
 				foreach (var token in tokens)
 					args.Add(new ResultCommand(token));
 			}
