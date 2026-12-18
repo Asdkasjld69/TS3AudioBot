@@ -1,13 +1,13 @@
 # FeedlineNews — TS3AudioBot 新闻语音轨道
 
 独立的“新闻音频轨”：接收 feedline 的出站 webhook，把新条目标题按入队顺序用
-DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读，并并入现有混音管线。
+百炼流式 TTS（WebSocket 双向流，`qwen-audio-3.1-tts-flash`，与 ChatBridge 同一模型、音色与凭据）朗读，并并入现有混音管线。
 
 ## 上下游与现有 TTS 轨一致
 
 | 阶段 | ChatBridge TTS 轨 | FeedlineNews 新闻轨 |
 | --- | --- | --- |
-| 上游合成 | DeepSeek `/v1/tools/tts` → PCM | 同一个 DeepSeek `/v1/tools/tts` → PCM |
+| 上游合成 | 百炼流式 TTS（WebSocket，24kHz/16bit/单声道 PCM） | 同一模型与凭据，同为 WebSocket 流式 |
 | 转码 | ffmpeg → 48kHz / 16bit / 立体声 s16le | ffmpeg → 同样参数 |
 | 音源 | 非阻塞 `TtsSource`（后台预读环队，Read 空则返回 0） | 同构 `NewsSource` |
 | 下游 | `Player.MergePipe` 与音乐逐样本混音 → TimePipe → EncoderPipe → 目标 | 同一条链 |
@@ -26,7 +26,7 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
   "Listen": "127.0.0.1:9000",
   "Path": "/feedline-hook",
   "Token": "",
-  "Voice": "stella",
+  "Voice": "loongstella_v3.1",
   "DuckMusicFactor": 0.25,
   "CueSpeechDuckFactor": 0.25,
   "MaxQueue": 50,
@@ -36,7 +36,7 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
       "Name": "morning",
       "StartTime": "06:00",
       "EndTime": "12:00",
-      "Voice": "tide",
+      "Voice": "longanzhi_v3.1",
       "CueSets": [
         {
           "Name": "BreakingNewsBrief",
@@ -63,7 +63,7 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
       "Name": "evening",
       "StartTime": "18:00",
       "EndTime": "00:00",
-      "Voice": "tide",
+      "Voice": "longanzhi_v3.1",
       "CueSets": [
         {
           "Name": "NightNewsBrief",
@@ -112,19 +112,20 @@ DeepSeek TTS（`/v1/tools/tts`，与 ChatBridge 同一接口与凭据）朗读�
   - `!newscue` / `!newscue list [slot]`：查看各时段曲组与下一场将使用的曲组
   - `!newscue add <slot> <name> <intro> <loop> <outro>`：向时段追加一组，三个音频路径须为已存在文件
   - `!newscue remove <slot> <name|序号>`：按名称或 1 起始序号删除一组（至少保留一组）
-  - `!newscue voice <slot> <stella|tide|inherit>`：设置该时段的朗读音色（stella 女声 / tide 男声 / inherit 继承全局 `Voice`）
+  - `!newscue voice <slot> <loongstella|longanzhi|inherit>`：设置该时段的朗读音色（loongstella 女声 / longanzhi 龙安智男声 / inherit 继承全局 `Voice`）
   每次修改立即写回 `FeedlineNews.settings.json`（临时文件 + 替换），重启后仍保留；
   权限项为 `cmd.newscue`（已列在 `rights.toml` 的 Playing 规则中）。
 - 音色按时段：`TimeSlots[].Voice` 非空时优先于全局 `Voice`；默认时段音色：
-  `morning` 男声 `tide`、`evening` 男声 `tide`、`midday`/`night` 继承全局（`stella`）。
+  `morning` 男声 `longanzhi`、`evening` 男声 `longanzhi`、`midday`/`night` 继承全局（`loongstella`）。
 - `Token` 为空时，自动从 `/etc/feedline/config.json` 里指向本监听地址的 hook
   的 `X-Bot-Token` 请求头继承 token。
-- `Voice` 为 DeepSeek TTS 音色：`stella`（女声，默认）或 `tide`（男声），也接受
-  female/male/女/男 别名；未知音色降级为默认音色。不再使用本地模型，旧的
+- `Voice` 为百炼 TTS 音色：`loongstella`（女声，默认，`loongstella_v3.1`）或
+  `longanzhi`（龙安智男声，`longanzhi_v3.1`），也接受 female/male/女/男 以及旧别名
+  `stella`/`tide`；未知音色降级为默认音色。不再使用本地模型，旧的
   `EspeakPath` / `Speed` 字段被忽略。
-- API key 解析与 ChatBridge 相同：优先环境变量 `DEEPSEEK_API_KEY`，否则读
-  `/var/lib/ts3ab-codewhale/secrets/secrets.json` 的 `entries.deepseek`
-  （codewhale 凭据文件，bot 用户可读）。
+- API key 解析与 ChatBridge 相同：优先环境变量 `BAILIAN_API_KEY`（或 `DASHSCOPE_API_KEY`），
+  否则读 `/var/lib/ts3ab-codewhale/.bailian/config.json` 的 `api_key`；workspace 取自
+  同文件的 `workspace_id`（缺失时用默认业务空间）。
 
 ## 行为
 
@@ -154,5 +155,5 @@ install -o teamspeak -g teamspeak -m 644 PluginSources/FeedlineNews/FeedlineNews
 systemctl restart ts3audiobot.service
 ```
 
-合成走 DeepSeek API（`https://api.deepseek.com/v1/tools/tts`），不再需要本地 TTS
+合成走百炼流式 TTS（`wss://{workspace}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference`），不再需要本地 TTS
 模型或 `/mystorage/tts`。旧本地的 moss / piper 文件已清理。

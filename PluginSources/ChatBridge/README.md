@@ -105,7 +105,7 @@ ts3ab-ctl seek <秒> | volume 60 | volume +10
 ts3ab-ctl playlist play|queue <歌单名>
 ts3ab-ctl send <目标> <内容>
 ts3ab-ctl send <目标> -          # 正文从 stdin 读，逐字保真
-ts3ab-ctl say [--voice stella|tide] <文本>   # 语音播报
+ts3ab-ctl say [--voice loongstella|longanzhi] <文本>   # 语音播报
 ts3ab-ctl say stop                            # 打断播报
 ts3ab-ctl fx                                  # 音频效果链状态
 ts3ab-ctl fx params [模块]                    # 查看参数、范围与说明
@@ -115,7 +115,7 @@ ts3ab-ctl fx reset                            # 恢复默认参数
 ts3ab-ctl newscue [list [时段]]               # 查看新闻播报配乐曲组与下一场曲目
 ts3ab-ctl newscue add <时段> <曲组名> <片头> <循环> <片尾>   # 追加一组（持久化）
 ts3ab-ctl newscue remove <时段> <曲组名|序号>              # 删除一组（持久化）
-ts3ab-ctl newscue voice <时段> <stella|tide|inherit>       # 设置时段朗读音色（持久化）
+ts3ab-ctl newscue voice <时段> <loongstella|longanzhi|inherit>  # 设置时段朗读音色（持久化）
 ts3ab-ctl feedline status                     # feedline 新闻服务状态
 ts3ab-ctl feedline interval 60                # 新闻轮询间隔（10-3600 秒，持久化）
 ts3ab-ctl feedline disable <id> | enable <id> # 启停单个信源（持久化）
@@ -149,8 +149,9 @@ feedlined 自己写回 `/etc/feedline/config.json`，重启后仍然生效。
 ### 语音播报（TTS）
 
 用户明确要求「念出来 / 语音播报 / 读一遍」时，模型把要读的文本交给
-`ts3ab-ctl say`。插件调 DeepSeek 的整段合成接口（`/v1/tools/tts`），
-把返回的 PCM 喂给 ffmpeg 转成 48kHz 立体声，**作为一条额外音源并入
+`ts3ab-ctl say`。插件调阿里云百炼的流式 TTS（WebSocket 双向流，
+`qwen-audio-3.1-tts-flash`，24kHz/16bit/单声道 PCM），收到一帧就写进
+ffmpeg 的 stdin，转成 48kHz 立体声后**作为一条额外音源并入
 `Player.MergePipe`**，与音乐逐样本混音后一起走
 `PreciseTimedPipe → EncoderPipe → CustomTargetPipe`。
 
@@ -159,8 +160,8 @@ feedlined 自己写回 `/etc/feedline/config.json`，重启后仍然生效。
 
 ```
 ts3ab-ctl say "文本"
-ts3ab-ctl say --voice tide "文本"     # 男声；不传默认 stella（女声）
-ts3ab-ctl say --voice tide -         # 正文从 stdin 读，逐字保真
+ts3ab-ctl say --voice longanzhi "文本"  # 龙安智男声；不传默认 loongstella（女声）
+ts3ab-ctl say --voice longanzhi -      # 正文从 stdin 读，逐字保真
 ts3ab-ctl say stop                   # 打断当前播报
 ts3ab-ctl tts volume 60              # 播报音量（0-100，与 !volume 同一映射）
 ts3ab-ctl tts volume +10 | -10       # 增量；不带数字则报告当前值
@@ -178,8 +179,9 @@ ts3ab-ctl tts volume +10 | -10       # 增量；不带数字则报告当前值
 - **不抢麦**：人声源是非阻塞的（读不到数据就返回 `Read` 0），
   `PassiveMergePipe` 对返回 0 的源直接跳过，音乐按自己的节奏继续读；
   反过来，人声也不会因为音乐卡顿而被卡死在同一帧里。
-- **音色**：只有 `stella`（女声，默认）与 `tide`（男声），也接受
-  `female/male/女声/男声` 别名。**未知音色不报错，降级为默认 `stella`**，
+- **音色**：`loongstella`（女声，默认，实际 `loongstella_v3.1`）与 `longanzhi`
+  （龙安智男声，实际 `longanzhi_v3.1`），也接受 `female/male/女声/男声`
+  以及旧别名 `stella`/`tide`。**未知音色不报错，降级为默认 `loongstella`**，
   返回文案里会注明「音色「xxx」未知，已用默认」并记一行 INFO ——
   播报是辅助功能，不该因为用户随手写的名字（「低沉一点」）整条失败。
 
@@ -285,9 +287,9 @@ ts3ab-ctl tts volume +10 | -10       # 增量；不带数字则报告当前值
 
 安全与费用：
 
-- API key 优先取环境变量 `DEEPSEEK_API_KEY`，否则读
-  `/var/lib/ts3ab-codewhale/secrets/secrets.json` 的 `entries.deepseek`
-  （codewhale 自己的凭据文件，bot 用户可读）。
+- API key 优先取环境变量 `BAILIAN_API_KEY`（或 `DASHSCOPE_API_KEY`），否则读
+  `/var/lib/ts3ab-codewhale/.bailian/config.json` 的 `api_key`；接口地址里的
+  workspace 也从同一份配置的 `workspace_id` 读取（缺失时用默认业务空间）。
 - 语音从 bot 的频道语音通道播出，**私聊里的播报频道内其他人也能听到**；
   提示词要求模型在涉及保密内容时先提醒用户。
 - 按字符计费（汉字算 2 个字符）。`say` 不新增权限位：能聊天的用户就能
@@ -565,7 +567,7 @@ bot 可以在聊天里创建新 skill，且只影响自己这套 codewhale 环�
 - 发现方式：`CODEWHALE_HOME` 的 `skills_dir` 指向该目录
 - 沙箱内 bind 成 rw，模型用 `bash` 写入，`load_skill` 立即可加载
 
-内置的 52 个 skill 已复制进去（另加仓库自带、后装进去的 `upload-password`、`playlists`、`bot-control`、`bilibili-search`、`radio-search`），属主 `root` 权限 755——模型可读不可改，
+内置的 52 个 skill 已复制进去（另加仓库自带、后装进去的 `upload-password`、`playlists`、`bot-control`、`bilibili-search`、`radio-search`，以及 35 个百炼 `bailian-*` skill），属主 `root` 权限 755——模型可读不可改，
 只能新建自己的技能。这样既保留 `weather`/`memory-persistence` 等内置能力，
 又不会让聊天内容改写它们。
 
@@ -695,6 +697,28 @@ runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox \
 另外 `skills_dir` 会**替换**默认发现路径，不自带内置技能——所以必须把
 `~/.codewhale/skills/*` 一并复制进去，否则 `weather` 等会整体消失。
 
+### 百炼 CLI（`bl`）
+
+`bailian-cli` 通过 npm 全局装在 `/usr/local/bin/bl`（`/usr/local/bin/bailian` 同指向），
+`/usr` 在沙箱内只读可见，bot 内 `bash` 直接可调用（前提见下面的 `crypto-policies` 一条）。
+`bl skill init` 只把技能放在 `~/.bailian/skills`，不识别 codewhale，因此：
+
+- 主机全局 codewhale：`~/.codewhale/skills/bailian-*` 是指向 `/root/.bailian/skills/bailian-*` 的符号链接，
+  `codewhale doctor` 可看到全部 35 个；更新 `bl skill init` / `bl skill update` 后无需重新链接。
+- bot codewhale：35 个目录 `cp -a` 到 `/mystorage/audio/.ts3ab-skills/`（`root` 属主只读），
+  因为 `skills_dir` 替换默认路径且沙箱内禁符号链接。更新后需再次 `cp -a` 覆盖。
+- 鉴权：API key 写进各自 `$HOME/.bailian/config.json`（全局 `/root/.bailian/config.json`；
+  bot `/var/lib/ts3ab-codewhale/.bailian/config.json`，`0600 teamspeak`）。
+  两个环境都已 `bl config set --key language --value zh-CN`。
+- 沙箱内 `bl` 依赖 Node 读取 `/etc/ssl/openssl.cnf` 的 `.include /etc/crypto-policies/back-ends/opensslcnf.config`，
+  因此 `ts3ab-cw-sandbox` 额外 `--ro-bind /etc/crypto-policies /etc/crypto-policies`；
+  没有这条时 Node 会报 OpenSSL configuration error 退出（2）。验证：
+
+```bash
+runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox /usr/local/bin/bl --version
+runuser -u teamspeak -- /usr/local/bin/ts3ab-cw-sandbox /usr/local/bin/bl auth status --output json
+```
+
 ### 安全代价
 
 写入 `bash` 就能写技能目录，意味着频道里被授权的人可以让 bot 落一个
@@ -798,7 +822,7 @@ codewhale 的 `bash` 工具不继承 `CODEWHALE_MEMORY_DB`，靠环境变量会�
 `ts3ab-cw-sandbox` 内的进程只能看到：
 
 - `/mystorage` —— 只读挂载（`TS3AB_CW_RW=1` 才可写）
-- `/usr`、`/etc/pki`、`/etc/ssl`、`/etc/resolv.conf`、`/etc/hosts` 等运行时依赖 —— 只读
+- `/usr`、`/etc/pki`、`/etc/ssl`、`/etc/crypto-policies`（Node/OpenSSL 读取策略文件所需）、`/etc/resolv.conf`、`/etc/hosts` 等运行时依赖 —— 只读
 - `/var/lib/ts3ab-codewhale` —— codewhale 私有 HOME，可写
 - `/tmp` —— 临时 tmpfs
 

@@ -13,8 +13,8 @@
     ts3ab-ctl playlist queue <歌单名>
     ts3ab-ctl send <目标> <内容...>
     ts3ab-ctl send <目标> -          # 正文从 stdin 读，逐字保真
-    ts3ab-ctl say [--voice stella|tide] <文本...>
-    ts3ab-ctl say [--voice stella|tide] -   # 正文从 stdin 读
+    ts3ab-ctl say [--voice loongstella|longanzhi] <文本...>
+    ts3ab-ctl say [--voice loongstella|longanzhi] -   # 正文从 stdin 读
     ts3ab-ctl say stop               # 打断当前语音播报
     ts3ab-ctl fx                     # 音频效果链状态
     ts3ab-ctl fx help                # 效果器指令帮助
@@ -25,7 +25,7 @@
     ts3ab-ctl newscue [list [slot]]  # 查看新闻播报配乐曲组与下一场曲目
     ts3ab-ctl newscue add <slot> <name> <intro> <loop> <outro>  # 追加一组配乐（持久化）
     ts3ab-ctl newscue remove <slot> <name|序号>                 # 删除一组配乐（持久化）
-    ts3ab-ctl newscue voice <slot> <stella|tide|inherit>       # 设置时段朗读音色（持久化）
+    ts3ab-ctl newscue voice <slot> <loongstella|longanzhi|inherit>  # 设置时段朗读音色（持久化）
     ts3ab-ctl feedline status        # feedline 新闻服务状态
     ts3ab-ctl feedline interval 60   # 设置轮询间隔（10-3600 秒，持久化）
     ts3ab-ctl feedline disable <id>  # 停用某个信源
@@ -39,8 +39,8 @@
     ts3ab-ctl feedline config [JSON] # 直接读写 feedline /config
     ts3ab-ctl help
 
-say 让 bot 用 DeepSeek 合成语音读出来。音色不传就用默认（stella，女声），
-要男声用 --voice tide；写了不认识的音色会降级成默认，不会失败。
+say 让 bot 用百炼流式 TTS 合成语音读出来。音色不传就用默认（loongstella，女声），
+要男声用 --voice longanzhi（龙安智）；写了不认识的音色会降级成默认，不会失败。
 播报走 bot 的语音频道，所以频道里其他人也能听到。
 人声与音乐是混音同时播放，不会暂停或打断音乐；新提问、`say stop`
 只会打断人声，音乐照旧。
@@ -70,8 +70,8 @@ master（主增益）、limiter（限幅）。先用 `fx params` 看参数名与
 newscue 管理新闻播报的配乐（片头/循环/片尾曲组），每个时段有多组时，
 同一时段内每场播报按数组顺序循环下一组（1→2→…→1）。
 list 查看各时段曲组与下一场将用哪一组；add 追加一组（三个音频路径必须已存在）；
-remove 按曲组名或序号删除（至少保留一组）。voice <slot> <stella|tide|inherit>
-设置该时段朗读音色（stella 女声，tide 男声，inherit 继承全局 Voice）。
+remove 按曲组名或序号删除（至少保留一组）。voice <slot> <loongstella|longanzhi|inherit>
+设置该时段朗读音色（loongstella 女声，longanzhi 龙安智男声，inherit 继承全局 Voice）。
 改动立即生效并写回插件的 FeedlineNews.settings.json，重启后仍保留；参数里不能含空格。
 
 send 的目标可以是昵称、#clientId 或 uid:<uid>；带空格的昵称用双引号包起来。

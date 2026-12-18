@@ -202,6 +202,7 @@ namespace TS3AudioBot.Plugins
 				typeof(System.Net.Http.HttpClient).Assembly,
 				typeof(System.Net.Sockets.Socket).Assembly,
 				typeof(System.Net.WebRequest).Assembly,
+				typeof(System.Net.WebSockets.ClientWebSocket).Assembly,
 			};
 			var refLocations = AppDomain.CurrentDomain.GetAssemblies()
 				.Where(asm => !asm.IsDynamic && !string.IsNullOrEmpty(asm.Location))

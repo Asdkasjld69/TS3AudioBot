@@ -16,6 +16,7 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -74,11 +75,16 @@ namespace ChatBridge
 		private const int MaxPromptChars = 800;
 		private const int BusyNoticeLimit = 3;
 
-		// ── 语音播报（DeepSeek TTS）──
-		// 整段合成：JSON 进，24kHz/16bit/单声道 PCM 出（format=pcm 无容器头，便于直接喂 ffmpeg）。
-		// 播报复用 bot 自己的发送目标，因此与音乐同一条出口：能被打断，也受 !subscribe 影响。
-		private const string TtsEndpoint = "https://api.deepseek.com/v1/tools/tts";
-		private const string TtsDefaultVoice = "stella";
+		// ── 语音播报（阿里云百炼流式 TTS）──
+		// qwen-audio-3.1-tts-flash 通过 WebSocket 双向流式合成：
+		// run-task → task-started → continue-task 送文本 → finish-task → 二进制音频帧边收边喂 ffmpeg。
+		// 音频为 24kHz/16bit/单声道 PCM 裸流（format=pcm），ffmpeg 转 48kHz 立体声后并入 MergePipe。
+		// 音色：女声 loongstella（loongstella_v3.1）；男声 龙安智（longanzhi_v3.1）。
+		private const string TtsModel = "qwen-audio-3.1-tts-flash";
+		private const string TtsDefaultVoice = "loongstella_v3.1";
+		private const string TtsMaleVoice = "longanzhi_v3.1";
+		private const string TtsWsTemplate = "wss://{0}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference";
+		private const string TtsWorkspaceDefault = "ws-5funx2r03o1ysyuq";
 		private const int TtsSampleRate = 24000;
 		// 播报文本上限：正常回答 ≤200 字，这里留足余量但挡住整篇长文。
 		private const int TtsMaxChars = 1000;
@@ -87,8 +93,9 @@ namespace ChatBridge
 		// feedlined 的配置文件（含 HTTP API 的 token）与默认监听地址。
 		private const string FeedlineConfigFile = "/etc/feedline/config.json";
 		private const string FeedlineDefaultApi = "http://127.0.0.1:8787";
-		private static readonly TimeSpan TtsSynthesizeTimeout = TimeSpan.FromSeconds(45);
-		private static readonly string TtsSecretsFile = Path.Combine(HomeDir, "secrets", "secrets.json");
+		// 流式连接/首包超时；长文本的整体进度由 SpeakCore 的无进展检测兜底。
+		private static readonly TimeSpan TtsSynthesizeTimeout = TimeSpan.FromSeconds(30);
+		private static readonly string BailianConfigFile = Path.Combine(HomeDir, ".bailian", "config.json");
 
 		// 会话策略：私聊按 uid 一条长期会话（空闲 24 小时失效），
 		// 公共聊天（频道/服务器）全员共用一条，每 6 小时滚动换新。
@@ -180,7 +187,7 @@ namespace ChatBridge
 			"需要给指定用户发私信时用 ts3ab-ctl send <目标> <内容>，" +
 			"目标是昵称、#clientId 或 uid:；正文要逐字保留就用 send <目标> - 从 stdin 传入。" +
 			"用户明确要求「念出来 / 语音播报 / 读一遍 / 用语音说」时才用 ts3ab-ctl say 播报，不要每条回复都念；" +
-			"音色默认 stella（女声），用户要男声或低沉一些就用 say --voice tide；" +
+			"音色默认 loongstella（女声），用户要男声或低沉一些就用 say --voice longanzhi（龙安智）；" +
 			"用户嫌播报太响或太轻时用 ts3ab-ctl tts volume <0-100>（也支持 +N/-N），" +
 			"它与音乐音量独立、会持久化，且不影响 !volume；" +
 			"播报内容不超过 300 字；用户说停下/别念了就用 ts3ab-ctl say stop 打断。" +
@@ -202,7 +209,7 @@ namespace ChatBridge
 			"newscue 或 newscue list [时段] 查看各时段曲组（同一时段内每场播报按数组顺序循环下一组），" +
 			"newscue add <时段> <曲组名> <片头路径> <循环路径> <片尾路径> 追加一组（三个路径须是存在的音频文件），" +
 			"newscue remove <时段> <曲组名|序号> 删除一组（至少保留一组）。" +
-			"newscue voice <时段> <stella|tide|inherit> 设置该时段的朗读音色（stella 女声 / tide 男声 / inherit 继承全局；当前 morning、evening 为男声 tide）。" +
+			"newscue voice <时段> <loongstella|longanzhi|inherit> 设置该时段的朗读音色（loongstella 女声 / longanzhi 龙安智男声 / inherit 继承全局；当前 morning、evening 为男声 longanzhi）。" +
 			"时段名为 morning/midday/evening/night 等 settings 里的名称；改动立即生效并持久化，参数不能含空格。";
 
 		// 私聊：一个 uid 一条会话，可以回答得完整一些。
@@ -1425,9 +1432,9 @@ namespace ChatBridge
 					+ "tts volume [0-100|+N|-N]（播报音量，持久化）\n"
 					+ "playlist play <名字> | playlist queue <名字>\n"
 					+ "send <目标> <内容>（目标可为昵称、#clientId 或 uid:...）\n"
-					+ "say [--voice stella|tide] <文本> | say stop（语音播报 / 打断）\n"
+					+ "say [--voice loongstella|longanzhi] <文本> | say stop（语音播报 / 打断）\n"
 					+ "fx [参数...]（音频效果链：fx help / fx preset / fx params / fx set ...）\n"
-					+ "newscue [list [slot]|add <slot> <name> <intro> <loop> <outro>|remove <slot> <name|序号>|voice <slot> <stella|tide|inherit>]（新闻播报配乐/音色，持久化）\n"
+					+ "newscue [list [slot]|add <slot> <name> <intro> <loop> <outro>|remove <slot> <name|序号>|voice <slot> <loongstella|longanzhi|inherit>]（新闻播报配乐/音色，持久化）\n"
 					+ "feedline [status|interval <秒>|enable|disable <id>|notify_initial on|off|refresh [id|all]|sources|items [id|all] [数量]|add <id> <lang> <url> <名称>|remove <id>]";
 
 			case "status":
@@ -1829,14 +1836,14 @@ namespace ChatBridge
 		}
 
 		/// <summary>
-		/// 语音播报。音色不传就用默认（stella）；用户要男声就用 --voice tide。
+		/// 语音播报。音色不传就用默认（loongstella 女声）；用户要男声就用 --voice longanzhi（龙安智）。
 		/// say stop 立即打断当前播报。文本正文可以来自 stdin（ctl 的 "-"）。
 		/// </summary>
 		private Task<string> ControlSay(string arg)
 		{
 			var rest = (arg ?? string.Empty).Trim();
 			if (rest.Length == 0)
-				throw new InvalidOperationException("用法：say [--voice stella|tide] <文本>（say stop 打断）");
+				throw new InvalidOperationException("用法：say [--voice loongstella|longanzhi] <文本>（say stop 打断）");
 
 			if (rest == "stop" || rest == "--stop" || rest == "-s")
 			{
@@ -3019,8 +3026,8 @@ namespace ChatBridge
 		}
 
 		/// <summary>
-		/// DeepSeek TTS 播报器：整段合成 → ffmpeg 转 48kHz 立体声 → 作为一条额外音源
-		/// 并入 Player 的 MergePipe，与音乐逐样本混音。
+		/// 百炼流式 TTS 播报器：WebSocket 边收 PCM 帧边喂 ffmpeg 转 48kHz 立体声
+		/// → 作为一条额外音源并入 Player 的 MergePipe，与音乐逐样本混音。
 		///
 		/// 关键取舍是“混音”而不是“暂停音乐”：人声不再抢占 Player 的时间管线，
 		/// 所以音乐的时间轴继续走、拉流不中断、加载与解码都不被人声阻塞；
@@ -3029,7 +3036,6 @@ namespace ChatBridge
 		private sealed class TtsSpeaker : IDisposable
 		{
 			private static readonly Logger Log = PluginExtensions.GetLogger();
-			private static readonly HttpClient TtsHttp = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
 			private static readonly Regex CodeBlock = new Regex("```[\\s\\S]*?```", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 			private static readonly Regex MarkdownLink = new Regex(@"\[(.*?)\]\((.*?)\)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 			private static readonly Regex MarkdownMarks = new Regex(@"[`*_#>|]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -3051,7 +3057,6 @@ namespace ChatBridge
 			private readonly object sync = new object();
 			private CancellationTokenSource? activeCts;
 			private Process? ffmpeg;
-			private string? tempFile;
 			private long generation;
 
 			/// <summary>
@@ -3124,23 +3129,14 @@ namespace ChatBridge
 				// 这条语音在 Player 里的身份：ducking 与 TimePipe 持有都按它登记。
 				var holder = new object();
 				var held = false;
+				Task? synthTask = null;
+				Stream? pcmOut = null;
+				long synthPcmBytes = 0;
 				try
 				{
-					byte[] audio;
-					bool isWav;
-					using (var synth = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token))
-					{
-						synth.CancelAfter(TtsSynthesizeTimeout);
-						(audio, isWav) = await Synthesize(text, voice, synth.Token).ConfigureAwait(false);
-					}
-					cancel.Token.ThrowIfCancellationRequested();
-
-					var path = Path.Combine(Path.GetTempPath(),
-						"ts3ab-tts-" + Guid.NewGuid().ToString("N") + (isWav ? ".wav" : ".pcm"));
-					await File.WriteAllBytesAsync(path, audio, cancel.Token).ConfigureAwait(false);
-					tempFile = path;
-
-					var proc = StartFfmpeg(path, isWav);
+					// 流式合成：ffmpeg 从 stdin 读 24kHz/16bit/单声道 PCM，WebSocket 收到一帧就写一帧；
+					// 转码后的 48kHz 立体声经 TtsSource 预读进队列，再并进 MergePipe 与音乐混音。
+					var proc = StartFfmpegStream();
 					lock (sync) ffmpeg = proc;
 
 					var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -3149,13 +3145,47 @@ namespace ChatBridge
 					var voiceGain = AudioValues.HumanVolumeToFactor(Volume);
 					source = new TtsSource(proc.StandardOutput.BaseStream, voiceGain, () => done.TrySetResult(true));
 
+					var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+					pcmOut = proc.StandardInput.BaseStream;
+					var pcmOutLocal = pcmOut;
+					synthTask = Task.Run(async () =>
+					{
+						try
+						{
+							await SynthesizeStreaming(
+								text, voice, pcmOutLocal,
+								() => started.TrySetResult(true),
+								n => Interlocked.Add(ref synthPcmBytes, n),
+								cancel.Token).ConfigureAwait(false);
+						}
+						catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+						{
+							started.TrySetCanceled();
+							throw;
+						}
+						catch (Exception ex)
+						{
+							started.TrySetException(ex);
+							throw;
+						}
+						finally
+						{
+							// 无论成败都放行等待者，并关闭 ffmpeg stdin 让它冲刷剩余输出后退出。
+							started.TrySetResult(true);
+							try { pcmOutLocal.Dispose(); } catch { }
+						}
+					});
+
+					// 等 task-started：连接、凭据、模型与音色参数都在这一步校验。
+					await started.Task.ConfigureAwait(false);
+					cancel.Token.ThrowIfCancellationRequested();
+
 					lock (sync)
 					{
 						if (activeCts != cancel || cancel.IsCancellationRequested)
 							return "已打断。";
 
-						// 合成要花一两秒，用户可能刚按了 pause。这时挂上去只会
-						// 静默播完（闸门关着），所以宁可明确拒绝。
+						// 挂入前用户可能刚按了 pause：这时挂上去只会静默播完，所以宁可明确拒绝。
 						if (playManager.IsPlaying && player.Paused)
 							return "音乐当前是暂停状态，先继续播放再播报。";
 						// 并进混音管线：与音乐共用同一个时间轴与编码器，
@@ -3166,20 +3196,22 @@ namespace ChatBridge
 						// 包括“播报开始后才开始放的音乐”。
 						player.HoldMusicDucked(holder, DuckMusicFactor);
 						held = true;
-						Log.Info("ChatBridge: 人声并入混音（{0}，音量 {1:0.#}，时长 {2:0.#}s）",
+						Log.Info("ChatBridge: 人声并入混音（{0}，音量 {1:0.#}，流式 {2}，约 {3} 字）",
 							musicOn ? "与音乐同时播放，音乐压低" : "当前无音乐",
-							Volume,
-							audio.Length / (double)(TtsSampleRate * 2));
+							Volume, voice, text.Length);
 					}
 
-					var audioSeconds = audio.Length / (double)(TtsSampleRate * 2);
-					// 超时 Task 故意不挂取消令牌：否则 Stop() 一取消，它也会变成“已完成”。
-					var deadline = Task.Delay(TimeSpan.FromSeconds(audioSeconds + 30));
+					// 上限按朗读时间粗估，实际由无进展检测兜底；超时 Task 故意不挂取消令牌，
+					// 否则 Stop() 一取消，它也会变成“已完成”。
+					var maxSeconds = Math.Max(30.0, text.Length / 3.0) + 30.0;
+					var deadline = DateTime.UtcNow.AddSeconds(maxSeconds);
+					var lastPcm = -1L;
+					var lastProgressAt = DateTime.UtcNow;
 					using (cancel.Token.Register(() => done.TrySetCanceled()))
 					{
 						while (true)
 						{
-							var tick = await Task.WhenAny(done.Task, deadline, Task.Delay(250)).ConfigureAwait(false);
+							var tick = await Task.WhenAny(done.Task, Task.Delay(250)).ConfigureAwait(false);
 							if (cancel.IsCancellationRequested)
 								return "已打断。";
 							if (tick == done.Task)
@@ -3187,7 +3219,16 @@ namespace ChatBridge
 								await done.Task.ConfigureAwait(false);
 								break;
 							}
-							if (tick == deadline)
+
+							var pcmNow = Interlocked.Read(ref synthPcmBytes);
+							if (pcmNow != lastPcm)
+							{
+								lastPcm = pcmNow;
+								lastProgressAt = DateTime.UtcNow;
+							}
+							else if (DateTime.UtcNow - lastProgressAt > TimeSpan.FromSeconds(60) && !synthTask.IsCompleted)
+								return "播报超时，已停止。";
+							if (DateTime.UtcNow >= deadline)
 								return "播报超时，已停止。";
 
 							// 音乐 stop 会把 TimePipe 暂停，可能连人声一起按停。
@@ -3199,6 +3240,12 @@ namespace ChatBridge
 							else if (player.Paused && playManager.IsPlaying)
 								return "音乐已被暂停，播报已中止。";
 						}
+					}
+
+					if (synthTask.IsFaulted)
+					{
+						var ex = synthTask.Exception?.GetBaseException();
+						return "播报失败：" + (ex?.Message ?? "TTS 合成失败");
 					}
 
 					try
@@ -3216,11 +3263,21 @@ namespace ChatBridge
 							source.Consumed, source.Produced,
 							source.Produced == 0 ? 0 : source.Consumed * 100.0 / source.Produced);
 
+					var audioSeconds = Interlocked.Read(ref synthPcmBytes) / (double)(TtsSampleRate * 2);
 					return "已播报（" + voice + "，" + audioSeconds.ToString("0.#") + " 秒" + note + "）。";
 				}
 				catch (OperationCanceledException)
 				{
 					return "已打断。";
+				}
+				catch (TimeoutException ex)
+				{
+					return "播报失败：" + ex.Message;
+				}
+				catch (Exception ex)
+				{
+					Log.Warn(ex, "ChatBridge: TTS 播报异常");
+					return "播报失败：" + ex.Message;
 				}
 				finally
 				{
@@ -3230,6 +3287,11 @@ namespace ChatBridge
 							activeCts = null;
 					}
 
+					try { cancel.Cancel(); } catch { }
+					if (pcmOut != null)
+					{
+						try { pcmOut.Dispose(); } catch { }
+					}
 					if (source != null)
 					{
 						// 先摘出混音管线再关流：MergePipe 在下一轮 Read 时才会刷新快照，
@@ -3255,11 +3317,9 @@ namespace ChatBridge
 						try { proc.Dispose(); } catch { }
 					}
 
-					var path = tempFile;
-					tempFile = null;
-					if (path != null)
+					if (synthTask != null)
 					{
-						try { File.Delete(path); } catch { }
+						try { await synthTask.ConfigureAwait(false); } catch { }
 					}
 
 					cancel.Dispose();
@@ -3281,31 +3341,27 @@ namespace ChatBridge
 				try { proc.Dispose(); } catch { }
 			}
 
-			private Process StartFfmpeg(string inputPath, bool isWav)
+			private Process StartFfmpegStream()
 			{
 				var psi = new ProcessStartInfo
 				{
 					FileName = ffmpegPath,
+					RedirectStandardInput = true,
 					RedirectStandardOutput = true,
 					RedirectStandardError = true,
 					UseShellExecute = false,
 					CreateNoWindow = true,
 				};
 
-				// TTS 的 pcm 是 24kHz/16bit/单声道裸流，没有容器头；
-				// 若服务返回的是 wav（自带文件头），则让 ffmpeg 自己探测。
-				if (!isWav)
+				// 百炼流式 TTS 的 pcm 是 24kHz/16bit/单声道裸流，没有容器头，从 stdin 持续写入。
+				foreach (var arg in new[]
 				{
-					psi.ArgumentList.Add("-f");
-					psi.ArgumentList.Add("s16le");
-					psi.ArgumentList.Add("-ar");
-					psi.ArgumentList.Add(TtsSampleRate.ToString(CultureInfo.InvariantCulture));
-					psi.ArgumentList.Add("-ac");
-					psi.ArgumentList.Add("1");
-				}
-				psi.ArgumentList.Add("-i");
-				psi.ArgumentList.Add(inputPath);
-				foreach (var arg in new[] { "-ac", "2", "-ar", "48000", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1" })
+					"-f", "s16le",
+					"-ar", TtsSampleRate.ToString(CultureInfo.InvariantCulture),
+					"-ac", "1",
+					"-i", "pipe:0",
+					"-ac", "2", "-ar", "48000", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
+				})
 					psi.ArgumentList.Add(arg);
 
 				var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
@@ -3320,76 +3376,219 @@ namespace ChatBridge
 				return proc;
 			}
 
-			private static async Task<(byte[] Bytes, bool IsWav)> Synthesize(string text, string voice, CancellationToken ct)
+			private static readonly TimeSpan TtsRecvTimeout = TimeSpan.FromSeconds(60);
+
+			/// <summary>
+			/// 百炼流式 TTS：WebSocket 双向流。run-task → task-started（触发 onStarted）
+			/// → continue-task 送文本 + finish-task → 持续收二进制 PCM 帧写进 pcmOut → task-finished。
+			/// </summary>
+			private static async Task SynthesizeStreaming(
+				string text, string voice, Stream pcmOut, Action onStarted, Action<int> onAudio, CancellationToken ct)
 			{
 				var key = ReadApiKey();
-				var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
+				var workspace = ReadWorkspace();
+				var uri = new Uri(string.Format(CultureInfo.InvariantCulture, TtsWsTemplate, workspace));
+				using var ws = new ClientWebSocket();
+				ws.Options.SetRequestHeader("Authorization", "Bearer " + key);
+				ws.Options.SetRequestHeader("user-agent", "ts3audiobot");
+				using (var connect = CancellationTokenSource.CreateLinkedTokenSource(ct))
 				{
-					["text"] = text,
-					["voice_id"] = voice,
-					["format"] = "pcm",
-					["filter_markdown"] = true,
-				});
-
-				using var request = new HttpRequestMessage(HttpMethod.Post, TtsEndpoint);
-				request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + key);
-				request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
-				using var response = await TtsHttp
-					.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-
-				if (!response.IsSuccessStatusCode)
-				{
-					string detail;
-					try { detail = await response.Content.ReadAsStringAsync().ConfigureAwait(false); }
-					catch { detail = string.Empty; }
-					throw new InvalidOperationException(
-						"TTS 合成失败（HTTP " + (int)response.StatusCode + "）：" + Truncate(detail, 200));
+					connect.CancelAfter(TtsSynthesizeTimeout);
+					await ws.ConnectAsync(uri, connect.Token).ConfigureAwait(false);
 				}
 
-				var mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
-				var bytes = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-				var expectedLength = response.Content.Headers.ContentLength;
-				if (bytes.Length == 0)
-					throw new InvalidOperationException("TTS 没有返回音频。");
-				if (expectedLength.HasValue && expectedLength.Value != bytes.Length)
-					throw new InvalidOperationException(
-						"TTS 音频被中途截断（" + bytes.Length + "/" + expectedLength.Value + " 字节）。");
+				var taskId = Guid.NewGuid().ToString("D");
+				await SendTtsJson(ws, new Dictionary<string, object>
+				{
+					["header"] = new Dictionary<string, object>
+					{
+						["action"] = "run-task",
+						["task_id"] = taskId,
+						["streaming"] = "duplex",
+					},
+					["payload"] = new Dictionary<string, object>
+					{
+						["task_group"] = "audio",
+						["task"] = "tts",
+						["function"] = "SpeechSynthesizer",
+						["model"] = TtsModel,
+						["parameters"] = new Dictionary<string, object>
+						{
+							["text_type"] = "PlainText",
+							["voice"] = voice,
+							["format"] = "pcm",
+							["sample_rate"] = TtsSampleRate,
+						},
+						["input"] = new Dictionary<string, object>(),
+					},
+				}, ct).ConfigureAwait(false);
 
-				var isWav = mediaType.IndexOf("wav", StringComparison.OrdinalIgnoreCase) >= 0
-					|| (bytes.Length > 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F');
-				return (bytes, isWav);
+				var buf = new byte[64 * 1024];
+				var started = false;
+				var finished = false;
+				while (!finished)
+				{
+					var isBinary = false;
+					using var textBuf = new MemoryStream();
+					WebSocketReceiveResult res;
+					do
+					{
+						using var recv = CancellationTokenSource.CreateLinkedTokenSource(ct);
+						recv.CancelAfter(TtsRecvTimeout);
+						try
+						{
+							res = await ws.ReceiveAsync(new ArraySegment<byte>(buf), recv.Token).ConfigureAwait(false);
+						}
+						catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+						{
+							throw new TimeoutException("TTS 服务响应超时。");
+						}
+						if (res.MessageType == WebSocketMessageType.Close)
+							throw new InvalidOperationException("TTS 服务提前关闭了连接（" + ws.CloseStatus + "）。");
+						if (res.MessageType == WebSocketMessageType.Binary)
+						{
+							isBinary = true;
+							if (res.Count > 0)
+							{
+								await pcmOut.WriteAsync(buf, 0, res.Count, ct).ConfigureAwait(false);
+								onAudio(res.Count);
+							}
+						}
+						else if (res.Count > 0)
+						{
+							textBuf.Write(buf, 0, res.Count);
+						}
+					} while (!res.EndOfMessage);
+
+					if (isBinary)
+						continue;
+
+					var json = Encoding.UTF8.GetString(textBuf.ToArray());
+					var ev = TtsEventOf(json);
+					if (ev == "task-started")
+					{
+						if (started)
+							continue;
+						started = true;
+						onStarted();
+						// 单次 ≤20000 字；调用方已把文本限制在 TtsMaxChars 以内，一次送完。
+						await SendTtsJson(ws, new Dictionary<string, object>
+						{
+							["header"] = new Dictionary<string, object>
+							{
+								["action"] = "continue-task",
+								["task_id"] = taskId,
+								["streaming"] = "duplex",
+							},
+							["payload"] = new Dictionary<string, object>
+							{
+								["input"] = new Dictionary<string, object> { ["text"] = text },
+							},
+						}, ct).ConfigureAwait(false);
+						await SendTtsJson(ws, new Dictionary<string, object>
+						{
+							["header"] = new Dictionary<string, object>
+							{
+								["action"] = "finish-task",
+								["task_id"] = taskId,
+								["streaming"] = "duplex",
+							},
+							["payload"] = new Dictionary<string, object>
+							{
+								["input"] = new Dictionary<string, object>(),
+							},
+						}, ct).ConfigureAwait(false);
+					}
+					else if (ev == "task-failed")
+					{
+						throw new InvalidOperationException("TTS 合成失败：" + TtsErrorOf(json));
+					}
+					else if (ev == "task-finished")
+					{
+						finished = true;
+					}
+				}
+
+				try
+				{
+					using var close = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+					await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", close.Token).ConfigureAwait(false);
+				}
+				catch { }
+			}
+
+			private static async Task SendTtsJson(ClientWebSocket ws, object payload, CancellationToken ct)
+			{
+				var bytes = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(payload));
+				await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct)
+					.ConfigureAwait(false);
+			}
+
+			private static string? TtsEventOf(string json)
+			{
+				try { return JObject.Parse(json)["header"]?["event"]?.ToString(); }
+				catch { return null; }
+			}
+
+			private static string TtsErrorOf(string json)
+			{
+				try
+				{
+					var header = JObject.Parse(json)["header"] as JObject;
+					var code = header?["error_code"]?.ToString() ?? string.Empty;
+					var msg = header?["error_message"]?.ToString() ?? string.Empty;
+					var text = (code + " " + msg).Trim();
+					if (text.Length > 0)
+						return Truncate(text, 200);
+				}
+				catch { }
+				return Truncate(json, 200);
 			}
 
 			private static string ReadApiKey()
 			{
-				var env = Environment.GetEnvironmentVariable("DEEPSEEK_API_KEY");
+				var env = Environment.GetEnvironmentVariable("BAILIAN_API_KEY");
+				if (string.IsNullOrWhiteSpace(env))
+					env = Environment.GetEnvironmentVariable("DASHSCOPE_API_KEY");
 				if (!string.IsNullOrWhiteSpace(env))
 					return env.Trim();
 
+				var cfg = ReadBailianConfig();
+				var stored = cfg?["api_key"]?.ToString();
+				if (!string.IsNullOrWhiteSpace(stored))
+					return stored.Trim();
+
+				throw new InvalidOperationException(
+					"找不到百炼 API key（设置 BAILIAN_API_KEY 或 DASHSCOPE_API_KEY，或写入 " + BailianConfigFile + " 的 api_key）。");
+			}
+
+			private static string ReadWorkspace()
+			{
+				var cfg = ReadBailianConfig();
+				var workspace = cfg?["workspace_id"]?.ToString();
+				return string.IsNullOrWhiteSpace(workspace) ? TtsWorkspaceDefault : workspace.Trim();
+			}
+
+			private static JObject? ReadBailianConfig()
+			{
 				try
 				{
-					if (File.Exists(TtsSecretsFile))
-					{
-						var secrets = JsonConvert.DeserializeObject<TtsSecrets>(File.ReadAllText(TtsSecretsFile));
-						if (secrets?.Entries != null
-							&& secrets.Entries.TryGetValue("deepseek", out var stored)
-							&& !string.IsNullOrWhiteSpace(stored))
-							return stored.Trim();
-					}
+					if (!File.Exists(BailianConfigFile))
+						return null;
+					return JObject.Parse(File.ReadAllText(BailianConfigFile));
 				}
 				catch (Exception ex)
 				{
-					Log.Warn(ex, "ChatBridge: 读取 TTS 凭据失败（{0}）", TtsSecretsFile);
+					Log.Warn(ex, "ChatBridge: 读取百炼配置失败（{0}）", BailianConfigFile);
+					return null;
 				}
-
-				throw new InvalidOperationException(
-					"找不到 DeepSeek API key（设置 DEEPSEEK_API_KEY，或写入 " + TtsSecretsFile + "）。");
 			}
 
 			/// <summary>
 			/// 音色名解析。未知音色不报错，降级成默认音色：播报是辅助功能，
 			/// 用户随手写的名字（比如“低沉一点”“女”）不应该让整条播报失败。
 			/// 降级事实写进返回文案，免得用户以为选中的是别的音色。
+			/// 兼容旧别名：stella → 女声 loongstella_v3.1，tide → 男声 longanzhi_v3.1。
 			/// </summary>
 			private static string NormalizeVoice(string? voice, out bool fellBack)
 			{
@@ -3399,16 +3598,20 @@ namespace ChatBridge
 
 				switch (voice.Trim().ToLowerInvariant())
 				{
+				case "loongstella":
+				case "loongstella_v3.1":
 				case "stella":
 				case "female":
 				case "女":
 				case "女声":
-					return "stella";
+					return TtsDefaultVoice;
+				case "longanzhi":
+				case "longanzhi_v3.1":
 				case "tide":
 				case "male":
 				case "男":
 				case "男声":
-					return "tide";
+					return TtsMaleVoice;
 				default:
 					fellBack = true;
 					Log.Info("ChatBridge: 未知音色「{0}」，降级为默认 {1}", voice, TtsDefaultVoice);
@@ -3432,11 +3635,6 @@ namespace ChatBridge
 			{
 				try { Stop(); } catch { }
 				speakGate.Dispose();
-			}
-
-			private sealed class TtsSecrets
-			{
-				[JsonProperty("entries")] public Dictionary<string, string>? Entries { get; set; }
 			}
 
 			/// <summary>
